@@ -159,6 +159,26 @@ def test_s3client_symlink(testdir):
     assert client.read_bytes(resolved_path) == data
 
 
+def test_s3client_symlink_writes_both_metadata_keys(testdir, monkeypatch):
+    """New symlinks expose metadata readable by current and legacy clients."""
+    client = S3Client()
+    path = f"{testdir}/both-keys-link"
+    target = f"{testdir}/target.txt"
+    sent = {}
+    real_put_object = client._client.put_object
+
+    def record_put_object(**kwargs):
+        sent.update(kwargs)
+        return real_put_object(**kwargs)
+
+    monkeypatch.setattr(client._client, "put_object", record_put_object)
+    client.symlink_to(path, target)
+
+    assert sent["Metadata"] == {"symlink-target": target, "symlink_target": target}
+    assert client.is_symlink(path)
+    assert client.readlink(path) == target
+
+
 def test_s3client_legacy_symlink_metadata(monkeypatch):
     """Legacy S3 symlinks written with underscore symlink_target still resolve."""
     assert S3Client.symlink_target_metaname == "symlink-target"
@@ -194,6 +214,15 @@ def test_s3client_legacy_symlink_metadata(monkeypatch):
         },
     )
     assert client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/new.txt"
+
+    # Precedence is by presence, not truthiness: `or` would return the legacy target.
+    monkeypatch.setattr(
+        client,
+        "get_metadata",
+        lambda path: {"Metadata": {"symlink-target": "", "symlink_target": "old.txt"}},
+    )
+    with pytest.raises(ValueError):
+        client.readlink("s3://bucket/dir/link.txt")
 
 
 def test_s3client_glob(testdir):

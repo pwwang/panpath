@@ -188,6 +188,28 @@ async def test_asyncs3client_symlink(testdir):
     assert content == data
 
 
+async def test_asyncs3client_symlink_writes_both_metadata_keys(testdir, monkeypatch):
+    """New symlinks expose metadata readable by current and legacy clients."""
+    client = AsyncS3Client()
+    path = f"{testdir}/both-keys-link"
+    target = f"{testdir}/target.txt"
+    sent = {}
+    underlying = await client._get_client()
+    real_put_object = underlying.put_object
+
+    async def record_put_object(**kwargs):
+        sent.update(kwargs)
+        return await real_put_object(**kwargs)
+
+    monkeypatch.setattr(underlying, "put_object", record_put_object)
+    try:
+        await client.symlink_to(path, target)
+    finally:
+        monkeypatch.setattr(underlying, "put_object", real_put_object)
+
+    assert sent["Metadata"] == {"symlink-target": target, "symlink_target": target}
+
+
 async def test_asyncs3client_legacy_symlink_metadata(monkeypatch):
     """Legacy S3 symlinks written with underscore symlink_target still resolve."""
     assert AsyncS3Client.symlink_target_metaname == "symlink-target"
@@ -217,6 +239,14 @@ async def test_asyncs3client_legacy_symlink_metadata(monkeypatch):
 
     monkeypatch.setattr(client, "get_metadata", _meta_both)
     assert await client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/new.txt"
+
+    async def _meta_empty_new(path):
+        return {"Metadata": {"symlink-target": "", "symlink_target": "old.txt"}}
+
+    # Precedence is by presence, not truthiness: `or` would return the legacy target.
+    monkeypatch.setattr(client, "get_metadata", _meta_empty_new)
+    with pytest.raises(ValueError):
+        await client.readlink("s3://bucket/dir/link.txt")
 
 
 async def test_asyncs3client_glob(testdir):

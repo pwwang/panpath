@@ -320,9 +320,11 @@ class S3Client(SyncClient):
         """
         metadata = self.get_metadata(path)
         user_meta: Any = metadata.get("Metadata", {})
-        target = user_meta.get(self.__class__.symlink_target_metaname) or user_meta.get(
-            self.__class__._legacy_symlink_target_metaname
-        )
+        # Prefer the current key explicitly; `or` would fall back on an empty value.
+        if self.__class__.symlink_target_metaname in user_meta:
+            target = user_meta[self.__class__.symlink_target_metaname]
+        else:
+            target = user_meta.get(self.__class__._legacy_symlink_target_metaname)
         if not target:
             raise ValueError(f"Not a symlink: {path!r}")
 
@@ -342,12 +344,16 @@ class S3Client(SyncClient):
         """
         bucket, key = self.__class__._parse_path(path)
 
-        # Create empty object with symlink metadata
+        # Create empty object with symlink metadata. Write the legacy key too so
+        # 0.4.12 clients (which read only symlink_target) can resolve the link.
         self._client.put_object(
             Bucket=bucket,
             Key=key,
             Body=b"",
-            Metadata={self.__class__.symlink_target_metaname: target},
+            Metadata={
+                self.__class__.symlink_target_metaname: target,
+                self.__class__._legacy_symlink_target_metaname: target,
+            },
         )
 
     def glob(self, path: str, pattern: str) -> Iterator[str]:
