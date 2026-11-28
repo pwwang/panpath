@@ -17,6 +17,7 @@ import panpath.cloud as cloud_module
 import panpath.local_path as local_path_module
 from panpath import CloudPath, LocalPath, PanPath
 from panpath.clients import AsyncClient, AsyncFileHandle, SyncFileHandle
+from panpath.exceptions import MissingDependencyError
 
 
 class _MemHandle(SyncFileHandle):
@@ -259,6 +260,25 @@ async def test_a_glob_propagates_walk_errors(tmp_path):
     assert (await agen.__anext__()).name == "a.txt"
     with pytest.raises(RuntimeError, match="walk failed"):
         await agen.__anext__()
+
+
+async def test_a_resolve_and_a_copy_work_without_aiofiles(tmp_path, monkeypatch):
+    """a_resolve/a_copy use no aiofiles; only the aiofiles-backed methods may gate."""
+    monkeypatch.setattr(local_path_module, "HAS_AIOFILES", False)
+
+    src = LocalPath(tmp_path / "f.txt")
+    src.write_text("data")
+
+    assert await src.a_resolve() == src.resolve()
+
+    dst = LocalPath(tmp_path / "copy.txt")
+    await src.a_copy(dst)
+    assert dst.read_text() == "data"
+
+    for method in (src.a_stat, src.a_read_text, src.a_read_bytes, src.a_exists):
+        with pytest.raises(MissingDependencyError) as excinfo:
+            await method()
+        assert excinfo.value.package == "aiofiles"
 
 
 async def test_a_copy_honours_follow_symlinks(tmp_path):

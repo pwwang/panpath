@@ -111,13 +111,8 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
     async def a_resolve(self) -> "PanPath":
         """Resolve to an absolute path, following symlinks (async)."""
-        if not HAS_AIOFILES:
-            raise MissingDependencyError(
-                backend="async local paths",
-                package="aiofiles",
-                extra="all-async",
-            )
-        return await asyncio.to_thread(self.resolve)
+        # Pure path arithmetic plus at most one readlink; no thread hop needed.
+        return self.resolve()
 
     async def a_copy(self, target: Union[str, "Path"], follow_symlinks: bool = True) -> "PanPath":
         """Copy file to target.
@@ -136,12 +131,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         if CloudPath._is_cross_storage_op(str(self), target_str):
             await CloudPath._a_copy_cross_storage(self, target_str, follow_symlinks=follow_symlinks)
         else:
-            if not HAS_AIOFILES:
-                raise MissingDependencyError(
-                    backend="async local paths",
-                    package="aiofiles",
-                    extra="all-async",
-                )
+            # shutil.copy2 is genuinely blocking; keep it off the event loop.
             await asyncio.to_thread(
                 shutil.copy2, str(self), target_str, follow_symlinks=follow_symlinks
             )
