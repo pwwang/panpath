@@ -10,6 +10,8 @@ import threading
 import warnings
 import weakref
 
+import pytest
+
 import panpath
 import panpath.cloud as cloud_module
 from panpath import CloudPath, LocalPath, PanPath
@@ -410,8 +412,64 @@ async def test_async_client_get_client_retries_after_creation_failure():
         await client.close()
 
 
+async def test_close_during_creation_never_returns_a_closed_client():
+    """A close that races creation must cause retry instead of returning its dead result."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    created = []
+
+    class _GatedCreateClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            if not created:
+                entered.set()
+                await release.wait()
+            sdk = _FakeSDKClient()
+            created.append(sdk)
+            return sdk
+
+    client = _GatedCreateClient()
+    get_task = asyncio.create_task(client._get_client())
+    try:
+        await entered.wait()
+        await client.close()
+        release.set()
+
+        active = await get_task
+        assert created[0].closed is True
+        assert active is client._client
+        assert active.closed is False
+    finally:
+        release.set()
+        if not get_task.done():
+            get_task.cancel()
+        await asyncio.gather(get_task, return_exceptions=True)
+        await client.close()
+
+    assert all(sdk.closed for sdk in created)
+
+
+async def test_repeated_close_during_creation_terminates_with_an_error():
+    """Repeated invalidation during creation is bounded and closes every result."""
+    created = []
+
+    class _SelfClosingCreateClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            sdk = _FakeSDKClient()
+            created.append(sdk)
+            await self.close()
+            return sdk
+
+    client = _SelfClosingCreateClient()
+    with pytest.raises(RuntimeError, match="client closed during creation"):
+        await client._get_client()
+
+    assert created
+    assert all(sdk.closed for sdk in created)
+    assert client._client is None
+
+
 async def test_async_client_close_wins_over_in_flight_creation():
-    """close() during _create_client() must not deadlock, must close the result, and allow reuse."""
+    """close() during _create_client() must not deadlock and must never hand out the dead result."""
     entered = asyncio.Event()
     release = asyncio.Event()
     created = []
@@ -434,18 +492,20 @@ async def test_async_client_close_wins_over_in_flight_creation():
         await asyncio.wait_for(client.close(), timeout=1.0)
         assert client._client is None
 
-        # A subsequent _get_client() after close() must succeed and not be clobbered
-        # when the pre-close creation later completes.
+        # A subsequent _get_client() after close() must succeed.
         reused = await asyncio.wait_for(client._get_client(), timeout=1.0)
         assert client._client is reused
         assert reused.closed is False
 
+        # The pre-close waiter retries and shares the live client instead of
+        # being handed the closed one.
         release.set()
-        stale = await get_task
-        assert stale is not reused
-        assert stale.closed is True
-        assert client._client is reused
-        assert reused.closed is False
+        active = await get_task
+        assert active is reused
+        assert active.closed is False
+        stale = [sdk for sdk in created if sdk is not reused]
+        assert len(stale) == 1
+        assert stale[0].closed is True
 
         await client.close()
         assert client._client is None
@@ -457,16 +517,17 @@ async def test_async_client_close_wins_over_in_flight_creation():
         await asyncio.gather(get_task, return_exceptions=True)
 
 
-async def test_async_client_close_during_creation_leaves_no_cached_client():
-    """When close() lands mid-creation and no new call occurs, no client stays cached."""
+async def test_async_client_close_during_creation_retries_with_live_client():
+    """When close() lands mid-creation, the waiter retries and caches only a live client."""
     entered = asyncio.Event()
     release = asyncio.Event()
     created = []
 
     class _GatedCreateClient(_LifecycleAsyncClient):
         async def _create_client(self):
-            entered.set()
-            await release.wait()
+            if not created:
+                entered.set()
+                await release.wait()
             sdk = _FakeSDKClient()
             created.append(sdk)
             return sdk
@@ -477,11 +538,16 @@ async def test_async_client_close_during_creation_leaves_no_cached_client():
 
     await asyncio.wait_for(client.close(), timeout=1.0)
     release.set()
-    await get_task
+    active = await get_task
 
-    assert client._client is None
-    assert len(created) == 1
+    assert len(created) == 2
     assert created[0].closed is True
+    assert active is created[1]
+    assert active is client._client
+    assert active.closed is False
+
+    await client.close()
+    assert all(sdk.closed for sdk in created)
 
 
 def _run_pytest_with_emulator_error(

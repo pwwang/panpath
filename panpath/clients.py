@@ -244,6 +244,10 @@ class SyncClient(Client, ABC):
         return f"{path}/{target}"  # pragma: no cover
 
 
+class _ClientCreationRetry(Exception):
+    """Signal that a created SDK client was invalidated before publication."""
+
+
 class AsyncClient(Client, ABC):
     """Base class for asynchronous cloud storage clients."""
 
@@ -273,8 +277,11 @@ class AsyncClient(Client, ABC):
             if self._client_task is task:
                 self._client_task = None
         if self._close_epoch != epoch:
+            # close() ran while the client was being created; it must never be
+            # handed out. Closing it here and signalling a retry lets a later
+            # _get_client() build a live client instead.
             await self._close_client(client)
-            return client
+            raise _ClientCreationRetry
         self._client = client
         self._client_loop = weakref.ref(loop)
         _register_loop_cleanup(loop, self)
@@ -299,39 +306,48 @@ class AsyncClient(Client, ABC):
     async def _get_client(self) -> Any:
         """Get or create the underlying async SDK client for the running loop."""
         loop = asyncio.get_running_loop()
-        epoch = self._close_epoch
-        old_loop = self._client_loop() if self._client_loop is not None else None
-        if self._client is not None and (
-            old_loop is not loop
-            or old_loop.is_closed()
-            or self._is_client_closed(self._client)
-        ):
-            # Previous client was closed or belonged to another event loop; recreate.
-            old_client = self._client
-            self._unregister_cleanup()
-            self._client = None
-            self._client_loop = None
-            try:
-                if old_loop is loop:
-                    await self._close_client(old_client)
-                elif old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
-                    coro = self._close_client(old_client)
-                    try:
-                        asyncio.run_coroutine_threadsafe(coro, old_loop)
-                    except Exception:  # pragma: no cover
-                        coro.close()
-            except Exception:
-                pass
+        for _ in range(3):
+            old_loop = self._client_loop() if self._client_loop is not None else None
+            if self._client is not None and (
+                old_loop is not loop
+                or old_loop.is_closed()
+                or self._is_client_closed(self._client)
+            ):
+                # Previous client was closed or belonged to another event loop; recreate.
+                old_client = self._client
+                self._unregister_cleanup()
+                self._client = None
+                self._client_loop = None
+                try:
+                    if old_loop is loop:
+                        await self._close_client(old_client)
+                    elif old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
+                        coro = self._close_client(old_client)
+                        try:
+                            asyncio.run_coroutine_threadsafe(coro, old_loop)
+                        except Exception:  # pragma: no cover
+                            coro.close()
+                except Exception:
+                    pass
 
-        if self._client is None:
+            if self._client is not None:
+                return self._client
+
+            epoch = self._close_epoch
             task = self._client_task
             if task is None or task.done() or task.get_loop() is not loop:
                 task = loop.create_task(self._create_and_cache(loop, epoch))
                 if not task.done():
                     self._client_task = task
-            return await task
-
-        return self._client
+            try:
+                created = await task
+            except _ClientCreationRetry:
+                # close() invalidated the creation mid-flight; retry or take
+                # whatever live client is cached now.
+                continue
+            if self._client is created and not self._is_client_closed(created):
+                return created
+        raise RuntimeError("client closed during creation")
 
     async def close(self) -> None:
         """Close any open connections/resources."""
