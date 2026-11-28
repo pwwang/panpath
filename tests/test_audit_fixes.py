@@ -314,8 +314,84 @@ def test_async_client_drops_client_from_closed_and_stopped_loops():
         loop2.close()
 
 
-async def test_async_client_closes_previous_client_across_live_loops():
-    """Replacing a client from another thread's running loop schedules close on that loop."""
+def test_concurrent_first_use_from_two_loops_gets_per_loop_clients():
+    """Concurrent first use on two loops must build one client each and keep both."""
+    created = []
+    lock = threading.Lock()
+    arrived = threading.Semaphore(0)
+    release = threading.Event()
+
+    class _RacingCreateClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            # Hold both creators until both loops are inside creation.
+            arrived.release()
+            release.wait(timeout=5)
+            sdk = _FakeSDKClient()
+            with lock:
+                created.append(sdk)
+            return sdk
+
+    client = _RacingCreateClient()
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    threads = [
+        threading.Thread(target=loop.run_forever, daemon=True) for loop in loops
+    ]
+    for thread in threads:
+        thread.start()
+
+    try:
+        futures = [
+            asyncio.run_coroutine_threadsafe(client._get_client(), loop) for loop in loops
+        ]
+        assert arrived.acquire(timeout=5), "both loops did not start creating"
+        assert arrived.acquire(timeout=5), "both loops did not start creating"
+        release.set()
+        first, second = [future.result(timeout=10) for future in futures]
+
+        assert len(created) == 2
+        assert first is not second
+        assert first.closed is False
+        assert second.closed is False
+
+        # Each loop keeps its own client; acquiring on one never evicts the other.
+        again = [
+            asyncio.run_coroutine_threadsafe(client._get_client(), loop).result(timeout=5)
+            for loop in loops
+        ]
+        assert again[0] is first
+        assert again[1] is second
+
+        # Loop teardown must close only that loop's client.
+        asyncio.run_coroutine_threadsafe(loops[0].shutdown_asyncgens(), loops[0]).result(
+            timeout=5
+        )
+        assert first.closed is True
+        assert first.closed_on_loop is loops[0]
+        assert second.closed is False
+
+        still = asyncio.run_coroutine_threadsafe(
+            client._get_client(), loops[1]
+        ).result(timeout=5)
+        assert still is second
+        assert still.closed is False
+    finally:
+        release.set()
+        try:
+            asyncio.run_coroutine_threadsafe(client.close(), loops[1]).result(timeout=5)
+        except Exception:
+            pass
+        for loop in loops:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+        for thread in threads:
+            thread.join(timeout=5)
+        for loop in loops:
+            if not loop.is_closed():
+                loop.close()
+
+
+async def test_async_client_keeps_a_client_per_running_loop():
+    """Each running loop gets and keeps its own SDK client; close() closes all."""
     loop1 = asyncio.new_event_loop()
     started = threading.Event()
 
@@ -330,15 +406,25 @@ async def test_async_client_closes_previous_client_across_live_loops():
 
     client = _LifecycleAsyncClient()
     try:
-        sdk1 = asyncio.run_coroutine_threadsafe(client._get_client(), loop1).result(timeout=5.0)
+        sdk1 = asyncio.run_coroutine_threadsafe(client._get_client(), loop1).result(
+            timeout=5.0
+        )
         sdk2 = await client._get_client()
 
         assert sdk2 is not sdk1
+        assert sdk1.closed is False
+
+        sdk1_again = asyncio.run_coroutine_threadsafe(
+            client._get_client(), loop1
+        ).result(timeout=5.0)
+        assert sdk1_again is sdk1
+
+        await client.close()
+        assert sdk2.closed is True
         assert sdk1.closed_event.wait(timeout=2.0), "old client was not closed on its loop"
         assert sdk1.closed is True
         assert sdk1.closed_on_loop is loop1
     finally:
-        await client.close()
         loop1.call_soon_threadsafe(loop1.stop)
         thread.join(timeout=5.0)
         loop1.close()

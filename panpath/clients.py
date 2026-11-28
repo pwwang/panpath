@@ -48,7 +48,10 @@ def _register_loop_cleanup(loop: asyncio.AbstractEventLoop, client: "AsyncClient
             )
             for active in pending:
                 try:
-                    await active.close()
+                    # Loop-scoped: teardown of this loop must not close another
+                    # loop's cached client.
+                    if current_loop is not None:
+                        await active._close_loop(current_loop)
                 except Exception:  # pragma: no cover
                     pass
             await original_shutdown()
@@ -248,43 +251,93 @@ class _ClientCreationRetry(Exception):
     """Signal that a created SDK client was invalidated before publication."""
 
 
-class AsyncClient(Client, ABC):
-    """Base class for asynchronous cloud storage clients."""
+class _ClientSlot:
+    """Per-loop cache entry: the loop's SDK client and any pending creation task."""
 
-    _client: Any = None
-    # Weak: the cleanup registry holds this client strongly, so a strong loop
-    # reference would keep its WeakKeyDictionary key alive forever.
-    _client_loop: Optional["weakref.ref[asyncio.AbstractEventLoop]"] = None
-    _client_task: Optional["asyncio.Task[Any]"] = None
+    __slots__ = ("client", "task")
+
+    def __init__(self) -> None:
+        self.client: Any = None
+        self.task: Optional["asyncio.Task[Any]"] = None
+
+
+class AsyncClient(Client, ABC):
+    """Base class for asynchronous cloud storage clients.
+
+    SDK clients are cached per event loop, so concurrent first use from two
+    loops builds one client per loop and neither loop's teardown closes the
+    other loop's client. The slot map is keyed weakly so a loop stays
+    collectable once nothing else references it.
+    """
+
+    _slots: Optional[
+        "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ClientSlot]"
+    ] = None
     _close_epoch: int = 0
 
     def __init__(self) -> None:
-        self._client = None
-        self._client_loop = None
-        self._client_task = None
+        self._slots = weakref.WeakKeyDictionary()
         self._close_epoch = 0
+
+    def _loop_slots(self) -> "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ClientSlot]":
+        """Return the per-loop slot map, creating it for subclasses that skip ``__init__``."""
+        slots = self._slots
+        if slots is None:
+            slots = self._slots = weakref.WeakKeyDictionary()
+        return slots
+
+    @property
+    def _client(self) -> Any:
+        """Read-only view of the running loop's cached SDK client, if any."""
+        slots = self._slots
+        if not slots:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - no loop, nothing cached for it
+            return None
+        slot = slots.get(loop)
+        return None if slot is None else slot.client
+
+    @property
+    def _client_task(self) -> Optional["asyncio.Task[Any]"]:
+        """Read-only view of the running loop's in-flight creation task, if any."""
+        slots = self._slots
+        if not slots:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - no loop, nothing cached for it
+            return None
+        slot = slots.get(loop)
+        return None if slot is None else slot.task
 
     async def _create_client(self) -> Any:
         """Create a new underlying async SDK client."""
         raise NotImplementedError  # pragma: no cover
 
-    async def _create_and_cache(self, loop: asyncio.AbstractEventLoop, epoch: int) -> Any:
-        """Create the underlying SDK client and cache it for ``loop``."""
+    async def _create_and_cache(
+        self, loop: asyncio.AbstractEventLoop, slot: _ClientSlot, epoch: int
+    ) -> Any:
+        """Create the underlying SDK client and publish it in ``slot``."""
         task = asyncio.current_task()
         try:
             client = await self._create_client()
         finally:
-            if self._client_task is task:
-                self._client_task = None
-        if self._close_epoch != epoch:
-            # close() ran while the client was being created; it must never be
-            # handed out. Shield the close so cancelling this task cannot leak
-            # the invalidated client, then signal a retry so a later
-            # _get_client() builds a live client instead.
+            if slot.task is task:
+                slot.task = None
+        if self._close_epoch != epoch or self._loop_slots().get(loop) is not slot:
+            # close() or loop teardown discarded this slot mid-creation; the
+            # client must never be handed out. Shield the close so cancelling
+            # this task cannot leak the invalidated client, then signal a
+            # retry so a later _get_client() builds a live client instead.
             await asyncio.shield(self._close_client(client))
             raise _ClientCreationRetry
-        self._client = client
-        self._client_loop = weakref.ref(loop)
+        if slot.client is not None:
+            # Another creator won the publish race; close ours, hand out theirs.
+            await asyncio.shield(self._close_client(client))
+            return slot.client
+        slot.client = client
         _register_loop_cleanup(loop, self)
         return client
 
@@ -292,54 +345,58 @@ class AsyncClient(Client, ABC):
         """Close the underlying async SDK client."""
         await client.close()
 
+    async def _close_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Close only ``loop``'s cached SDK client (called during loop shutdown)."""
+        slots = self._slots
+        if not slots:
+            return
+        slot = slots.pop(loop, None)
+        if slot is None:
+            return
+        slot.task = None
+        client = slot.client
+        slot.client = None
+        if client is not None:
+            await self._close_client(client)
+
     def _is_client_closed(self, client: Any) -> bool:
         """Check whether the underlying SDK client has already been closed."""
         return False  # pragma: no cover
 
-    def _unregister_cleanup(self) -> None:
-        """Remove this client from its event loop's cleanup registry."""
-        loop = self._client_loop() if self._client_loop is not None else None
-        if loop is not None:
-            clients = _LOOP_CLIENTS.get(loop)
-            if clients is not None:
-                clients.discard(self)
+    def _unregister_cleanup(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Remove this client from ``loop``'s cleanup registry."""
+        clients = _LOOP_CLIENTS.get(loop)
+        if clients is not None:
+            clients.discard(self)
 
     async def _get_client(self) -> Any:
         """Get or create the underlying async SDK client for the running loop."""
         loop = asyncio.get_running_loop()
+        slots = self._loop_slots()
         for _ in range(3):
-            old_loop = self._client_loop() if self._client_loop is not None else None
-            if self._client is not None and (
-                old_loop is not loop
-                or old_loop.is_closed()
-                or self._is_client_closed(self._client)
-            ):
-                # Previous client was closed or belonged to another event loop; recreate.
-                old_client = self._client
-                self._unregister_cleanup()
-                self._client = None
-                self._client_loop = None
+            slot = slots.get(loop)
+            if slot is None:
+                slot = _ClientSlot()
+                slots[loop] = slot
+            client = slot.client
+            if client is not None and self._is_client_closed(client):
+                # Cached client was closed out from under us; replace it.
+                slot.client = None
+                self._unregister_cleanup(loop)
                 try:
-                    if old_loop is loop:
-                        await self._close_client(old_client)
-                    elif old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
-                        coro = self._close_client(old_client)
-                        try:
-                            asyncio.run_coroutine_threadsafe(coro, old_loop)
-                        except Exception:  # pragma: no cover
-                            coro.close()
+                    await self._close_client(client)
                 except Exception:
                     pass
-
-            if self._client is not None:
-                return self._client
+                client = None
+            if client is not None:
+                return client
 
             epoch = self._close_epoch
-            task = self._client_task
-            if task is None or task.done() or task.get_loop() is not loop:
-                task = loop.create_task(self._create_and_cache(loop, epoch))
+            task = slot.task
+            if task is None or task.done():
+                task = loop.create_task(self._create_and_cache(loop, slot, epoch))
                 if not task.done():
-                    self._client_task = task
+                    slot.task = task
             try:
                 # Shielded: one waiter's cancellation must not cancel the
                 # shared creation out from under the others.
@@ -352,20 +409,37 @@ class AsyncClient(Client, ABC):
                 if task.cancelled():
                     raise RuntimeError("client creation was cancelled") from None
                 raise
-            if self._client is created and not self._is_client_closed(created):
+            if slot.client is created and not self._is_client_closed(created):
                 return created
         raise RuntimeError("client closed during creation")
 
     async def close(self) -> None:
         """Close any open connections/resources."""
         self._close_epoch += 1
-        self._client_task = None
-        if self._client is not None:
-            client = self._client
-            self._unregister_cleanup()
-            self._client = None
-            self._client_loop = None
-            await self._close_client(client)
+        slots = self._slots
+        if not slots:
+            return
+        try:
+            running: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - always awaited from a loop
+            running = None
+        for loop, slot in list(slots.items()):
+            slots.pop(loop, None)
+            slot.task = None
+            client = slot.client
+            if client is None:
+                continue
+            slot.client = None
+            self._unregister_cleanup(loop)
+            if loop is running:
+                await self._close_client(client)
+            elif not loop.is_closed() and loop.is_running():
+                coro = self._close_client(client)
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except Exception:  # pragma: no cover
+                    coro.close()
+            # A closed or stopped loop cannot run close(); its client is dropped.
 
     @abstractmethod
     async def exists(self, path: str) -> bool:
