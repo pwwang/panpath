@@ -468,6 +468,127 @@ async def test_repeated_close_during_creation_terminates_with_an_error():
     assert client._client is None
 
 
+async def test_cancelled_waiter_does_not_cancel_shared_creation():
+    """Cancelling one waiter must leave the shared creation running and cached."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    created = []
+
+    class _GatedCreateClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            entered.set()
+            await release.wait()
+            sdk = _FakeSDKClient()
+            created.append(sdk)
+            return sdk
+
+    client = _GatedCreateClient()
+    waiter = asyncio.create_task(client._get_client())
+    try:
+        await entered.wait()
+        creation = client._client_task
+        assert creation is not None
+
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        release.set()
+        sdk = await asyncio.wait_for(creation, timeout=1.0)
+        assert len(created) == 1
+        assert sdk is created[0]
+        assert client._client is created[0]
+        assert client._client_task is None
+        assert created[0].closed is False
+    finally:
+        release.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await client.close()
+
+    assert created[0].closed is True
+
+
+async def test_cancelled_shared_creation_raises_clear_error_for_every_waiter():
+    """Cancelling the shared creation must fail waiters with a clear error, not a hang."""
+    entered = asyncio.Event()
+
+    class _HangingCreateClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+    client = _HangingCreateClient()
+    waiters = [asyncio.create_task(client._get_client()) for _ in range(2)]
+    await entered.wait()
+
+    creation = client._client_task
+    assert creation is not None
+    creation.cancel()
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*waiters, return_exceptions=True), timeout=1.0
+    )
+    assert all(isinstance(r, RuntimeError) for r in results), results
+    assert all("client creation was cancelled" in str(r) for r in results)
+    assert client._client is None
+    assert client._client_task is None
+
+
+async def test_cancelled_creation_still_closes_the_invalidated_client():
+    """A close-invalidated client is closed even if the creation task is cancelled mid-close."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    close_entered = asyncio.Event()
+    close_release = asyncio.Event()
+    created = []
+
+    class _SlowCloseClient(_LifecycleAsyncClient):
+        async def _create_client(self):
+            entered.set()
+            await release.wait()
+            sdk = _FakeSDKClient()
+            created.append(sdk)
+            return sdk
+
+        async def _close_client(self, client):
+            close_entered.set()
+            await close_release.wait()
+            await super()._close_client(client)
+
+    client = _SlowCloseClient()
+    waiter = asyncio.create_task(client._get_client())
+    try:
+        await entered.wait()
+        creation = client._client_task
+        assert creation is not None
+        await client.close()
+        release.set()
+        await asyncio.wait_for(close_entered.wait(), timeout=1.0)
+
+        creation.cancel()
+
+        results = await asyncio.wait_for(
+            asyncio.gather(waiter, return_exceptions=True), timeout=1.0
+        )
+        assert isinstance(results[0], RuntimeError), results
+        assert client._client is None
+
+        close_release.set()
+        for _ in range(100):
+            if created and created[0].closed:
+                break
+            await asyncio.sleep(0.01)
+        assert created[0].closed is True
+    finally:
+        release.set()
+        close_release.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 async def test_async_client_close_wins_over_in_flight_creation():
     """close() during _create_client() must not deadlock and must never hand out the dead result."""
     entered = asyncio.Event()

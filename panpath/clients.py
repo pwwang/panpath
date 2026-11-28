@@ -278,9 +278,10 @@ class AsyncClient(Client, ABC):
                 self._client_task = None
         if self._close_epoch != epoch:
             # close() ran while the client was being created; it must never be
-            # handed out. Closing it here and signalling a retry lets a later
-            # _get_client() build a live client instead.
-            await self._close_client(client)
+            # handed out. Shield the close so cancelling this task cannot leak
+            # the invalidated client, then signal a retry so a later
+            # _get_client() builds a live client instead.
+            await asyncio.shield(self._close_client(client))
             raise _ClientCreationRetry
         self._client = client
         self._client_loop = weakref.ref(loop)
@@ -340,11 +341,17 @@ class AsyncClient(Client, ABC):
                 if not task.done():
                     self._client_task = task
             try:
-                created = await task
+                # Shielded: one waiter's cancellation must not cancel the
+                # shared creation out from under the others.
+                created = await asyncio.shield(task)
             except _ClientCreationRetry:
                 # close() invalidated the creation mid-flight; retry or take
                 # whatever live client is cached now.
                 continue
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise RuntimeError("client creation was cancelled") from None
+                raise
             if self._client is created and not self._is_client_closed(created):
                 return created
         raise RuntimeError("client closed during creation")
