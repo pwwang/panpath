@@ -425,6 +425,27 @@ def test_gsclient_rmtree(testdir):
     assert not client.exists(f"{dir_path}/subdir/file2.txt")
 
 
+def test_gsclient_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = GSClient()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    client.mkdir(target, exist_ok=True)
+    client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        client.mkdir(path, exist_ok=True)
+        client.write_bytes(f"{path}/keep.txt", data)
+
+    client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not client.exists(f"{target}/keep.txt")
+    assert not client.exists(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert client.read_bytes(f"{path}/keep.txt") == data
+
+
 def test_gsclient_copytree(testdir):
     """Test copying a directory tree using GSClient."""
     client = GSClient()

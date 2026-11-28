@@ -368,6 +368,25 @@ def test_s3client_rmtree(testdir):
         assert not client.exists(f"{dirpath}/{name}")
 
 
+def test_s3client_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = S3Client()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        client.write_bytes(f"{path}/keep.txt", data)
+
+    client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not client.exists(f"{target}/keep.txt")
+    assert not client.is_dir(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert client.read_bytes(f"{path}/keep.txt") == data
+
+
 def test_s3client_copy(testdir):
     """Test copying an object using S3Client."""
     client = S3Client()

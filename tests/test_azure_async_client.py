@@ -346,6 +346,27 @@ async def test_asyncazureblobclient_rmtree(testdir):
     await client.rmtree(dirpath, ignore_errors=True)
 
 
+async def test_asyncazureblobclient_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = AsyncAzureBlobClient()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    await client.mkdir(target, exist_ok=True)
+    await client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        await client.mkdir(path, exist_ok=True)
+        await client.write_bytes(f"{path}/keep.txt", data)
+
+    await client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not await client.exists(f"{target}/keep.txt")
+    assert not await client.exists(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert await client.read_bytes(f"{path}/keep.txt") == data
+
+
 async def test_asyncazureblobclient_copy(testdir):
     """Test copying a blob using AsyncAzureBlobClient."""
     client = AsyncAzureBlobClient()
