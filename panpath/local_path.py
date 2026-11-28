@@ -5,6 +5,7 @@ import asyncio
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path, PosixPath, WindowsPath
 from typing import Any, AsyncGenerator, Iterator, List, Optional, Tuple, Union
 from panpath.base import PanPath
@@ -13,6 +14,10 @@ from panpath.exceptions import MissingDependencyError
 
 # Determine the concrete Path class for the current platform
 _ConcretePath = WindowsPath if os.name == "nt" else PosixPath
+
+# How many glob matches may be produced ahead of the async consumer.
+_GLOB_BUFFER = 16
+_GLOB_END = object()
 
 try:
     import aiofiles  # type: ignore[import-untyped]
@@ -264,10 +269,59 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         if not pattern:
             raise ValueError("Unacceptable pattern: {!r}".format(pattern))
 
-        # aiofiles does not support globbing natively; run sync glob in a worker thread
-        matches = await asyncio.to_thread(lambda: list(self.glob(pattern)))
-        for match in matches:
-            yield match
+        # aiofiles does not support globbing natively; walk with sync glob in a
+        # worker thread and hand matches over as they are produced. The semaphore
+        # bounds how far the producer may run ahead of the consumer.
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        slots = threading.Semaphore(_GLOB_BUFFER)
+        stop = threading.Event()
+        errors: List[BaseException] = []
+
+        def _produce() -> None:
+            try:
+                matches = self.glob(pattern)
+                try:
+                    for match in matches:
+                        if stop.is_set():
+                            return
+                        slots.acquire()
+                        if stop.is_set():
+                            return
+                        try:
+                            loop.call_soon_threadsafe(queue.put_nowait, match)
+                        except RuntimeError:  # event loop closed
+                            return
+                finally:
+                    # 3.13+ returns a map object, which has no close().
+                    close = getattr(matches, "close", None)
+                    if close is not None:
+                        close()
+                if not stop.is_set():
+                    loop.call_soon_threadsafe(queue.put_nowait, _GLOB_END)
+            except BaseException as exc:
+                if not stop.is_set():
+                    errors.append(exc)
+                    try:
+                        loop.call_soon_threadsafe(queue.put_nowait, _GLOB_END)
+                    except RuntimeError:  # event loop closed
+                        pass
+
+        thread = threading.Thread(target=_produce, name="panpath-a_glob", daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = await queue.get()
+                slots.release()
+                if item is _GLOB_END:
+                    if errors:
+                        raise errors[0]
+                    return
+                yield item
+        finally:
+            stop.set()
+            # Wake a producer blocked on slots.acquire() so it observes stop.
+            slots.release()
 
     async def a_rglob(  # type: ignore[override]
         self,
@@ -291,9 +345,14 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         if not pattern:
             raise ValueError("Unacceptable pattern: {!r}".format(pattern))
 
-        # use a_glob to implement rglob
-        async for path in self.a_glob(f"**/{pattern}"):
-            yield path
+        # use a_glob to implement rglob; closing the inner generator on early
+        # exit stops its worker thread instead of leaving it walking.
+        paths = self.a_glob(f"**/{pattern}")
+        try:
+            async for path in paths:
+                yield path
+        finally:
+            await paths.aclose()
 
     # Async I/O operations (prefixed with a_)
     async def a_exists(self) -> bool:

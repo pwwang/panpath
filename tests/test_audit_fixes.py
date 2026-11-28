@@ -14,6 +14,7 @@ import pytest
 
 import panpath
 import panpath.cloud as cloud_module
+import panpath.local_path as local_path_module
 from panpath import CloudPath, LocalPath, PanPath
 from panpath.clients import AsyncClient, AsyncFileHandle, SyncFileHandle
 
@@ -204,6 +205,60 @@ async def test_a_rmtree_does_not_follow_dir_symlinks(tmp_path):
 
     assert not tree.exists()
     assert (outside / "keep.txt").exists()
+
+
+def _make_glob_tree(root, count):
+    root.mkdir(parents=True)
+    for i in range(count):
+        sub = root / f"d{i % 10}"
+        sub.mkdir(exist_ok=True)
+        (sub / f"f{i}.txt").write_text("x")
+
+
+@pytest.mark.parametrize("method, pattern", [("a_glob", "**/*.txt"), ("a_rglob", "*.txt")])
+async def test_glob_takes_only_what_the_consumer_asks_for(tmp_path, method, pattern):
+    """One match then aclose() must not walk the whole tree."""
+    produced = []
+    exhausted = threading.Event()
+
+    class _RecordingPath(LocalPath):
+        def glob(self, pattern, *args, **kwargs):
+            try:
+                for match in super().glob(pattern, *args, **kwargs):
+                    produced.append(match)
+                    yield match
+            finally:
+                exhausted.set()
+
+    root = _RecordingPath(tmp_path / "tree")
+    _make_glob_tree(root, 400)
+
+    agen = getattr(root, method)(pattern)
+    first = await agen.__anext__()
+    assert first.suffix == ".txt"
+
+    await agen.aclose()
+
+    assert exhausted.wait(timeout=5.0), "the producer kept walking after the consumer left"
+    assert len(produced) < 200, f"walked {len(produced)} of 400 matches for one result"
+
+
+async def test_a_glob_propagates_walk_errors(tmp_path):
+    """An error from the sync walk must surface in the consumer, after prior matches."""
+
+    class _ExplodingPath(LocalPath):
+        def glob(self, pattern, *args, **kwargs):
+            yield from super().glob(pattern, *args, **kwargs)
+            raise RuntimeError("walk failed")
+
+    root = _ExplodingPath(tmp_path / "boom")
+    root.mkdir()
+    (root / "a.txt").write_text("x")
+
+    agen = root.a_glob("*.txt")
+    assert (await agen.__anext__()).name == "a.txt"
+    with pytest.raises(RuntimeError, match="walk failed"):
+        await agen.__anext__()
 
 
 async def test_a_copy_honours_follow_symlinks(tmp_path):
