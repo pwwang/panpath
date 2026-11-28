@@ -457,7 +457,10 @@ class GSClient(SyncClient):
         src_blob = src_bucket.blob(src_blob_name)
 
         # Copy blob
-        src_bucket.copy_blob(src_blob, tgt_bucket, tgt_blob_name)
+        try:
+            src_bucket.copy_blob(src_blob, tgt_bucket, tgt_blob_name)
+        except NotFound as e:
+            raise FileNotFoundError(f"Source not found: {src}") from e
 
         # Delete source
         src_blob.delete()

@@ -325,6 +325,29 @@ async def test_asyncs3client_rename(testdir):
         await client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
 
 
+async def test_asyncs3client_rename_succeeds_when_head_object_is_denied(testdir, monkeypatch):
+    """Rename can proceed when HeadObject is denied but copy/delete are allowed."""
+    client = AsyncS3Client()
+    source = f"{testdir}/head-denied-source.txt"
+    target = f"{testdir}/head-denied-target.txt"
+    await client.write_bytes(source, b"rename me")
+    underlying = await client._get_client()
+    original_head_object = underlying.head_object
+
+    async def deny_head_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "HeadObject"
+        )
+
+    monkeypatch.setattr(underlying, "head_object", deny_head_object)
+    try:
+        await PanPath(source, async_client=client).a_rename(target)
+    finally:
+        monkeypatch.setattr(underlying, "head_object", original_head_object)
+
+    assert await client.read_bytes(target) == b"rename me"
+
+
 async def test_asyncs3client_rename_markerless_directory(testdir):
     """A prefix-only directory has no marker; a_rename must still move it."""
     client = AsyncS3Client()

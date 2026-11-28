@@ -425,10 +425,6 @@ class AzureBlobClient(SyncClient):
             src: Source Azure path
             dst: Target Azure path
         """
-        if not self.exists(src):
-            raise FileNotFoundError(f"Source not found: {src}")
-
-        # Copy to new location
         src_container, src_blob = self.__class__._parse_path(src)
         tgt_container, tgt_blob = self.__class__._parse_path(dst)
 
@@ -436,7 +432,10 @@ class AzureBlobClient(SyncClient):
         tgt_blob_client = self._client.get_blob_client(tgt_container, tgt_blob)
 
         # Copy blob
-        tgt_blob_client.start_copy_from_url(src_blob_client.url)
+        try:
+            tgt_blob_client.start_copy_from_url(src_blob_client.url)
+        except ResourceNotFoundError as e:
+            raise FileNotFoundError(f"Source not found: {src}") from e
 
         # Delete source
         src_blob_client.delete_blob()

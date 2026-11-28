@@ -288,6 +288,23 @@ def test_gsclient_rename(testdir):
     content = client.read_bytes(target_path)
     assert content == data
 
+    # Rename non-existent blob
+    with pytest.raises(FileNotFoundError):
+        client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
+
+
+def test_gsclient_rename_succeeds_when_exists_is_denied(testdir, monkeypatch):
+    """Rename does not rely on exists(), which reports denied probes as False."""
+    client = GSClient()
+    source_path = f"{testdir}/exists-denied-source.txt"
+    target_path = f"{testdir}/exists-denied-target.txt"
+    client.write_bytes(source_path, b"rename me")
+
+    monkeypatch.setattr(client, "exists", lambda path: False)
+    client.rename(source_path, target_path)
+
+    assert client.read_bytes(target_path) == b"rename me"
+
 
 def test_gsclient_list_dir(testdir):
     """Test listing directory contents using GSClient."""

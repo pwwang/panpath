@@ -523,17 +523,18 @@ class AsyncGSClient(AsyncClient):
             src: Source GCS path
             dst: Target GCS path
         """
-        if not await self.exists(src):
-            raise FileNotFoundError(f"Source not found: {src}")
-
-        # Copy to new location
         src_bucket_name, src_blob_name = self.__class__._parse_path(src)
         tgt_bucket_name, tgt_blob_name = self.__class__._parse_path(dst)
 
         storage = await self._get_client()
 
         # Copy blob (read then write)
-        data = await storage.download(src_bucket_name, src_blob_name)
+        try:
+            data = await storage.download(src_bucket_name, src_blob_name)
+        except Exception as e:
+            if getattr(e, "status", None) == 404:
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            raise
         await storage.upload(tgt_bucket_name, tgt_blob_name, data)
 
         # Delete source

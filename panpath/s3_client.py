@@ -484,14 +484,32 @@ class S3Client(SyncClient):
             src: Source S3 path
             dst: Target S3 path
         """
-        # Copy to new location
         src_bucket, src_key = self.__class__._parse_path(src)
         tgt_bucket, tgt_key = self.__class__._parse_path(dst)
 
+        try:
+            response = self._client.list_objects_v2(
+                Bucket=src_bucket, Prefix=src_key, MaxKeys=1
+            )
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            if code not in ("403", "AccessDenied", "Forbidden"):
+                raise
+        else:
+            if not any(obj["Key"] == src_key for obj in response.get("Contents", [])):
+                raise FileNotFoundError(f"Source not found: {src}")
+
         # Copy object
-        self._client.copy_object(
-            Bucket=tgt_bucket, Key=tgt_key, CopySource={"Bucket": src_bucket, "Key": src_key}
-        )
+        try:
+            self._client.copy_object(
+                Bucket=tgt_bucket, Key=tgt_key, CopySource={"Bucket": src_bucket, "Key": src_key}
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            raise
 
         # Delete source
         self._client.delete_object(Bucket=src_bucket, Key=src_key)

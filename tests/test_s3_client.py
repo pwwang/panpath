@@ -293,6 +293,24 @@ def test_s3client_rename(testdir):
     assert content == data
 
 
+def test_s3client_rename_succeeds_when_head_object_is_denied(testdir, monkeypatch):
+    """Rename can proceed when HeadObject is denied but copy/delete are allowed."""
+    client = S3Client()
+    source = f"{testdir}/head-denied-source.txt"
+    target = f"{testdir}/head-denied-target.txt"
+    client.write_bytes(source, b"rename me")
+
+    def deny_head_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "HeadObject"
+        )
+
+    monkeypatch.setattr(client._client, "head_object", deny_head_object)
+    PanPath(source, client=client).rename(target)
+
+    assert client.read_bytes(target) == b"rename me"
+
+
 def test_s3client_rename_markerless_directory(testdir):
     """A prefix-only directory has no marker; rename must still move it."""
     client = S3Client()

@@ -329,9 +329,6 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         Returns:
             New path instance
         """
-        if not (self.exists() or self.is_dir()):
-            raise FileNotFoundError(f"Source path does not exist: {self}")
-
         target_str = str(target)
         target_path: PanPath
         if isinstance(target, PanPath):
@@ -748,9 +745,6 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         Returns:
             New path instance
         """
-        if not (await self.a_exists() or await self.a_is_dir()):
-            raise FileNotFoundError(f"Source path does not exist: {self}")
-
         target_str = str(target)
         target_path: PanPath
         if isinstance(target, PanPath):

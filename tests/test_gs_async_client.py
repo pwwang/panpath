@@ -283,6 +283,22 @@ async def test_asyncgsclient_rename(testdir):
         await client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
 
 
+async def test_asyncgsclient_rename_succeeds_when_exists_is_denied(testdir, monkeypatch):
+    """Rename does not rely on exists(), which reports denied probes as False."""
+    client = AsyncGSClient()
+    source_path = f"{testdir}/exists-denied-source.txt"
+    target_path = f"{testdir}/exists-denied-target.txt"
+    await client.write_bytes(source_path, b"rename me")
+
+    async def deny_exists(path):
+        return False
+
+    monkeypatch.setattr(client, "exists", deny_exists)
+    await client.rename(source_path, target_path)
+
+    assert await client.read_bytes(target_path) == b"rename me"
+
+
 async def test_asyncgsclient_rmdir(testdir):
     """Test removing a blob using AsyncGSClient."""
     client = AsyncGSClient()

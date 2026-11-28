@@ -560,19 +560,36 @@ class AsyncS3Client(AsyncClient):
             src: Source S3 path
             dst: Target S3 path
         """
-        # Check if source exists
-        if not await self.exists(src):
-            raise FileNotFoundError(f"Source not found: {src}")
-
-        # Copy to new location
+        # Rename an object, preserving permission errors on the operation itself.
         src_bucket, src_key = self.__class__._parse_path(src)
         dst_bucket, dst_key = self.__class__._parse_path(dst)
 
         client = await self._get_client()
+        try:
+            response = await client.list_objects_v2(
+                Bucket=src_bucket, Prefix=src_key, MaxKeys=1
+            )
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            if code not in ("403", "AccessDenied", "Forbidden"):
+                raise
+        else:
+            if not any(obj["Key"] == src_key for obj in response.get("Contents", [])):
+                raise FileNotFoundError(f"Source not found: {src}")
+
         # Copy object
-        await client.copy_object(
-            Bucket=dst_bucket, Key=dst_key, CopySource={"Bucket": src_bucket, "Key": src_key}
-        )
+        try:
+            await client.copy_object(
+                Bucket=dst_bucket,
+                Key=dst_key,
+                CopySource={"Bucket": src_bucket, "Key": src_key},
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            raise
 
         # Delete source
         await client.delete_object(Bucket=src_bucket, Key=src_key)

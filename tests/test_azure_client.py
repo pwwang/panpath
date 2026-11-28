@@ -266,6 +266,19 @@ def test_azureblobclient_rename(testdir):
         client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
 
 
+def test_azureblobclient_rename_succeeds_when_exists_is_denied(testdir, monkeypatch):
+    """Rename does not rely on exists(), which reports denied probes as False."""
+    client = AzureBlobClient()
+    source_path = f"{testdir}/exists-denied-source.txt"
+    target_path = f"{testdir}/exists-denied-target.txt"
+    client.write_bytes(source_path, b"rename me")
+
+    monkeypatch.setattr(client, "exists", lambda path: False)
+    client.rename(source_path, target_path)
+
+    assert client.read_bytes(target_path) == b"rename me"
+
+
 def test_azureblobclient_rmdir(testdir):
     """Test removing a blob using AzureBlobClient."""
     client = AzureBlobClient()

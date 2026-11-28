@@ -472,9 +472,6 @@ class AsyncAzureBlobClient(AsyncClient):
             source: Source Azure path
             target: Target Azure path
         """
-        if not await self.exists(src):
-            raise FileNotFoundError(f"Source not found: {src}")
-
         # Copy to new location
         client = await self._get_client()
         src_container, src_blob = self.__class__._parse_path(src)
@@ -484,7 +481,10 @@ class AsyncAzureBlobClient(AsyncClient):
         tgt_blob_client = client.get_blob_client(tgt_container, tgt_blob)
 
         # Copy blob
-        await tgt_blob_client.start_copy_from_url(src_blob_client.url)
+        try:
+            await tgt_blob_client.start_copy_from_url(src_blob_client.url)
+        except ResourceNotFoundError as e:
+            raise FileNotFoundError(f"Source not found: {src}") from e
 
         # Delete source
         await src_blob_client.delete_blob()
