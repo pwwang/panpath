@@ -1181,6 +1181,102 @@ async def test_cloudpath_readlink_local_target_omits_client_kwargs(monkeypatch):
     ]
 
 
+def _symlink_or_skip(target, link_path):
+    """Create a symlink, skipping the test where the platform forbids it."""
+    try:
+        os.symlink(str(target), str(link_path))
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - platform dependent
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
+def _files_without_following(root):
+    """Regular files under root, never descending into symlinked directories."""
+    found = []
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        found.extend(os.path.join(dirpath, name) for name in filenames)
+    return sorted(found)
+
+
+def test_copytree_not_following_preserves_directory_symlinks(tmp_path):
+    """follow_symlinks=False must copy the link, not the linked directory."""
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "secret.txt").write_text("external")
+
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    _symlink_or_skip(src / "real", src / "linkdir")
+    _symlink_or_skip(external, src / "extdir")
+    _symlink_or_skip(".", src / "loop")
+
+    dst = tmp_path / "dst"
+    result = PanPath(src).copytree(str(dst), follow_symlinks=False)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert os.path.islink(dst / "linkdir")
+    assert os.readlink(dst / "linkdir") == os.readlink(src / "linkdir")
+    assert os.path.islink(dst / "extdir")
+    assert os.readlink(dst / "extdir") == os.readlink(src / "extdir")
+    # A self-referential link is copied, not entered, so this cannot recurse.
+    assert os.path.islink(dst / "loop")
+    assert os.readlink(dst / "loop") == "."
+    # Linked directories' contents were not duplicated into dst.
+    assert _files_without_following(dst) == [str(dst / "real" / "real.txt")]
+
+
+def test_copytree_not_following_keeps_relative_directory_symlinks_relative(tmp_path):
+    """A relative directory link keeps its exact target after the copy."""
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    (src / "sub").mkdir()
+    _symlink_or_skip("real", src / "rellink")
+    _symlink_or_skip("../real", src / "sub" / "nested_link")
+
+    dst = tmp_path / "dst"
+    PanPath(src).copytree(dst, follow_symlinks=False)
+
+    assert os.path.islink(dst / "rellink")
+    assert not os.path.isabs(os.readlink(dst / "rellink"))
+    assert os.readlink(dst / "rellink") == "real"
+    assert os.path.islink(dst / "sub" / "nested_link")
+    assert os.readlink(dst / "sub" / "nested_link") == "../real"
+
+
+def test_copytree_following_symlinks_copies_directory_contents(tmp_path):
+    """The default follow_symlinks=True still materialises linked directories."""
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    _symlink_or_skip(src / "real", src / "linkdir")
+
+    dst = tmp_path / "dst"
+    result = PanPath(src).copytree(dst)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert not os.path.islink(dst / "linkdir")
+    assert os.path.isdir(dst / "linkdir")
+    assert (dst / "linkdir" / "real.txt").read_text() == "content"
+
+
+def test_copytree_not_following_preserves_file_symlinks(tmp_path):
+    """Current behaviour: a file symlink is copied as a link, target unchanged."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "target.txt").write_text("content")
+    _symlink_or_skip("target.txt", src / "linkfile")
+
+    dst = tmp_path / "dst"
+    PanPath(src).copytree(dst, follow_symlinks=False)
+
+    assert os.path.islink(dst / "linkfile")
+    assert os.readlink(dst / "linkfile") == "target.txt"
+    assert (dst / "linkfile").read_text() == "content"
+
+
 async def test_async_s3_client_fresh_not_reported_closed():
     """Fresh AsyncS3Client SDK client has no sessions yet and must not be treated as closed."""
     from panpath.s3_async_client import AsyncS3Client

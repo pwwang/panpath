@@ -845,8 +845,17 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 src_path = entry
                 dest_path = target / entry.name
 
-                if src_path.is_dir():
+                is_dir = src_path.is_dir()
+                if is_dir and (follow_symlinks or not src_path.is_symlink()):
                     src_path.copytree(dest_path, follow_symlinks=follow_symlinks)
+                elif is_dir:
+                    # Preserve directory symlinks verbatim instead of recursing.
+                    os.symlink(
+                        os.readlink(str(src_path)),
+                        str(dest_path),
+                        target_is_directory=True,
+                    )
+                    shutil.copystat(str(src_path), str(dest_path), follow_symlinks=False)
                 else:
                     src_path.copy(dest_path, follow_symlinks=follow_symlinks)
 
