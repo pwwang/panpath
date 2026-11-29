@@ -1,10 +1,10 @@
 import pytest
 import sys
+from panpath import PanPath
 from panpath.s3_async_client import AsyncS3Client, ClientError
 from .utils import async_generator_to_list
 
-# Get S3 bucket from environment or use default
-S3_BUCKET = "panpath-test2"
+from .conftest import S3_BUCKET
 
 
 @pytest.fixture
@@ -88,7 +88,9 @@ async def test_asyncs3client_exists():
 async def test_asyncs3client_read_bytes():
     """Test reading bytes from an object using AsyncS3Client."""
     client = AsyncS3Client()
-    with pytest.raises(ClientError):
+    # Live AWS returns AccessDenied (ClientError) for a missing bucket;
+    # moto returns NoSuchBucket, which panpath maps to FileNotFoundError.
+    with pytest.raises((ClientError, FileNotFoundError)):
         await client.read_bytes("s3://nonexistent-bucket-12345/nonexistent-blob.txt")
     with pytest.raises(FileNotFoundError):
         await client.read_bytes(f"s3://{S3_BUCKET}/nonexistent-blob.txt")
@@ -100,7 +102,7 @@ async def test_asyncs3client_read_bytes():
 async def test_asyncs3client_read_text():
     """Test reading text from an object using AsyncS3Client."""
     client = AsyncS3Client()
-    with pytest.raises(ClientError):
+    with pytest.raises((ClientError, FileNotFoundError)):
         await client.read_text("s3://nonexistent-bucket-12345/nonexistent-blob.txt")
     with pytest.raises(FileNotFoundError):
         await client.read_text(f"s3://{S3_BUCKET}/nonexistent-blob.txt")
@@ -143,10 +145,98 @@ async def test_asyncs3client_get_set_metadata(testdir):
     assert isinstance(metadata, dict)
     assert "ContentLength" in metadata
 
-    await client.set_metadata(path, {"custom_key": "custom_value"})
+    # Hyphens, not underscores: S3 user metadata travels as HTTP headers and
+    # underscore keys are dropped by many servers.
+    await client.set_metadata(path, {"custom-key": "custom-value"})
     metadata = await client.get_metadata(path)
-    assert "custom_key" in metadata.get("Metadata", {})
-    assert metadata["Metadata"]["custom_key"] == "custom_value"
+    assert "custom-key" in metadata.get("Metadata", {})
+    assert metadata["Metadata"]["custom-key"] == "custom-value"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"symlink_target": "s3://bucket/target.txt"},
+        {"symlink-target": "s3://bucket/target.txt"},
+        {"symlink_target": "s3://bucket/target.txt", "symlink-target": "s3://bucket/target.txt"},
+    ],
+    ids=["legacy-only", "hyphen-only", "both-equal"],
+)
+async def test_asyncs3client_set_metadata_writes_both_symlink_keys(testdir, metadata):
+    """Rewriting metadata always leaves both symlink spellings agreeing on disk."""
+    client = AsyncS3Client()
+    path = f"{testdir}/rewritten_symlink"
+    await client.touch(path)
+
+    await client.set_metadata(path, metadata)
+
+    user_meta = (await client.get_metadata(path))["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert await client.readlink(path) == "s3://bucket/target.txt"
+
+
+async def test_asyncs3client_set_metadata_prefers_hyphen_on_conflict(testdir):
+    """Conflicting spellings are reconciled to the hyphen key, which readlink prefers."""
+    client = AsyncS3Client()
+    path = f"{testdir}/conflicting_symlink"
+    await client.touch(path)
+
+    await client.set_metadata(
+        path, {"symlink-target": "s3://bucket/new.txt", "symlink_target": "s3://bucket/old.txt"}
+    )
+
+    user_meta = (await client.get_metadata(path))["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/new.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/new.txt"
+    assert await client.readlink(path) == "s3://bucket/new.txt"
+
+
+async def test_asyncs3client_set_metadata_does_not_invent_a_symlink(testdir):
+    """Plain metadata stays plain, and the caller's dict is never mutated."""
+    client = AsyncS3Client()
+    path = f"{testdir}/plain_metadata"
+    await client.touch(path)
+    metadata = {"custom-key": "v"}
+
+    await client.set_metadata(path, metadata)
+
+    user_meta = (await client.get_metadata(path))["Metadata"]
+    assert user_meta == {"custom-key": "v"}
+    assert "symlink-target" not in user_meta
+    assert "symlink_target" not in user_meta
+    assert not await client.is_symlink(path)
+    assert metadata == {"custom-key": "v"}
+
+
+async def test_asyncs3client_set_metadata_preserves_custom_keys(testdir):
+    """A custom key alongside a symlink key survives, and the caller's dict is unchanged."""
+    client = AsyncS3Client()
+    path = f"{testdir}/custom_plus_symlink"
+    await client.touch(path)
+    metadata = {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+    await client.set_metadata(path, metadata)
+
+    user_meta = (await client.get_metadata(path))["Metadata"]
+    assert user_meta["custom-key"] == "custom-value"
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert metadata == {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+
+async def test_asyncs3client_set_metadata_presence_not_truthiness(testdir):
+    """An empty-string target still counts as present and is mirrored."""
+    client = AsyncS3Client()
+    path = f"{testdir}/empty_symlink"
+    await client.touch(path)
+
+    await client.set_metadata(path, {"symlink_target": ""})
+
+    user_meta = (await client.get_metadata(path))["Metadata"]
+    assert "symlink-target" in user_meta
+    assert user_meta["symlink-target"] == ""
+    assert user_meta["symlink_target"] == ""
 
 
 async def test_asyncs3client_symlink(testdir):
@@ -182,6 +272,67 @@ async def test_asyncs3client_symlink(testdir):
     assert resolved_path == f"{testdir}/target_blob.txt"
     content = await client.read_bytes(resolved_path)
     assert content == data
+
+
+async def test_asyncs3client_symlink_writes_both_metadata_keys(testdir, monkeypatch):
+    """New symlinks expose metadata readable by current and legacy clients."""
+    client = AsyncS3Client()
+    path = f"{testdir}/both-keys-link"
+    target = f"{testdir}/target.txt"
+    sent = {}
+    underlying = await client._get_client()
+    real_put_object = underlying.put_object
+
+    async def record_put_object(**kwargs):
+        sent.update(kwargs)
+        return await real_put_object(**kwargs)
+
+    monkeypatch.setattr(underlying, "put_object", record_put_object)
+    try:
+        await client.symlink_to(path, target)
+    finally:
+        monkeypatch.setattr(underlying, "put_object", real_put_object)
+
+    assert sent["Metadata"] == {"symlink-target": target, "symlink_target": target}
+
+
+async def test_asyncs3client_legacy_symlink_metadata(monkeypatch):
+    """Legacy S3 symlinks written with underscore symlink_target still resolve."""
+    assert AsyncS3Client.symlink_target_metaname == "symlink-target"
+    client = AsyncS3Client()
+
+    async def _meta_abs(path):
+        return {"Metadata": {"symlink_target": "s3://bucket/target.txt"}}
+
+    monkeypatch.setattr(client, "get_metadata", _meta_abs)
+    assert await client.is_symlink("s3://bucket/dir/link.txt") is True
+    assert await client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/target.txt"
+
+    async def _meta_rel(path):
+        return {"Metadata": {"symlink_target": "target.txt"}}
+
+    monkeypatch.setattr(client, "get_metadata", _meta_rel)
+    assert await client.is_symlink("s3://bucket/dir/link.txt") is True
+    assert await client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/dir/target.txt"
+
+    async def _meta_both(path):
+        return {
+            "Metadata": {
+                "symlink-target": "s3://bucket/new.txt",
+                "symlink_target": "s3://bucket/old.txt",
+            }
+        }
+
+    monkeypatch.setattr(client, "get_metadata", _meta_both)
+    assert await client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/new.txt"
+
+    async def _meta_empty_new(path):
+        return {"Metadata": {"symlink-target": "", "symlink_target": "old.txt"}}
+
+    # Precedence is by presence, not truthiness: `or` would return the legacy target.
+    monkeypatch.setattr(client, "get_metadata", _meta_empty_new)
+    with pytest.raises(ValueError):
+        await client.readlink("s3://bucket/dir/link.txt")
 
 
 async def test_asyncs3client_glob(testdir):
@@ -290,6 +441,54 @@ async def test_asyncs3client_rename(testdir):
         await client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
 
 
+async def test_asyncs3client_rename_succeeds_when_head_object_is_denied(testdir, monkeypatch):
+    """Rename can proceed when HeadObject is denied but copy/delete are allowed."""
+    client = AsyncS3Client()
+    source = f"{testdir}/head-denied-source.txt"
+    target = f"{testdir}/head-denied-target.txt"
+    await client.write_bytes(source, b"rename me")
+    underlying = await client._get_client()
+    original_head_object = underlying.head_object
+
+    async def deny_head_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "HeadObject"
+        )
+
+    monkeypatch.setattr(underlying, "head_object", deny_head_object)
+    try:
+        await PanPath(source, async_client=client).a_rename(target)
+    finally:
+        monkeypatch.setattr(underlying, "head_object", original_head_object)
+
+    assert await client.read_bytes(target) == b"rename me"
+
+
+async def test_asyncs3client_rename_markerless_directory(testdir):
+    """A prefix-only directory has no marker; a_rename must still move it."""
+    client = AsyncS3Client()
+    source = f"{testdir}/markerless"
+    target = f"{testdir}/renamed"
+    await client.write_bytes(f"{source}/a.txt", b"data")
+
+    source_path = PanPath(source)
+    assert await source_path.a_is_dir()
+    assert not await source_path.a_exists()  # prefix-only: no directory marker
+
+    await source_path.a_rename(target)
+
+    assert not await source_path.a_is_dir()
+    moved = [item.name async for item in PanPath(target).a_iterdir()]
+    assert moved == ["a.txt"]
+    assert await PanPath(f"{target}/a.txt").a_read_bytes() == b"data"
+
+
+async def test_asyncs3client_rename_missing_path_raises(testdir):
+    """A genuinely missing a_rename source still raises FileNotFoundError."""
+    with pytest.raises(FileNotFoundError):
+        await PanPath(f"{testdir}/missing").a_rename(f"{testdir}/renamed-missing")
+
+
 async def test_asyncs3client_rmdir(testdir):
     """Test removing a directory using AsyncS3Client."""
     client = AsyncS3Client()
@@ -336,6 +535,25 @@ async def test_asyncs3client_rmtree(testdir):
     # Verify they no longer exist
     for name in blob_names:
         assert not await client.exists(f"{dirpath}/{name}")
+
+
+async def test_asyncs3client_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = AsyncS3Client()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    await client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        await client.write_bytes(f"{path}/keep.txt", data)
+
+    await client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not await client.exists(f"{target}/keep.txt")
+    assert not await client.is_dir(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert await client.read_bytes(f"{path}/keep.txt") == data
 
 
 async def test_asyncs3client_copy(testdir):

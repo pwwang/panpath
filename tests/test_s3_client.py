@@ -1,10 +1,9 @@
 import pytest
 import sys
+from panpath import PanPath
 from panpath.s3_client import S3Client, ClientError
 
-
-# Get S3 bucket from environment or use default
-S3_BUCKET = "panpath-test2"
+from .conftest import S3_BUCKET
 
 
 @pytest.fixture
@@ -64,7 +63,9 @@ def test_s3client_exists():
 def test_s3client_read_bytes():
     """Test reading bytes from an object using S3Client."""
     client = S3Client()
-    with pytest.raises(ClientError):
+    # Live AWS returns AccessDenied (ClientError) for a missing bucket;
+    # moto returns NoSuchBucket, which panpath maps to FileNotFoundError.
+    with pytest.raises((ClientError, FileNotFoundError)):
         client.read_bytes("s3://nonexistent-bucket-12345/nonexistent-blob.txt")
     with pytest.raises(FileNotFoundError):
         client.read_bytes(f"s3://{S3_BUCKET}/nonexistent-blob.txt")
@@ -76,7 +77,7 @@ def test_s3client_read_bytes():
 def test_s3client_read_text():
     """Test reading text from an object using S3Client."""
     client = S3Client()
-    with pytest.raises(ClientError):
+    with pytest.raises((ClientError, FileNotFoundError)):
         client.read_text("s3://nonexistent-bucket-12345/nonexistent-blob.txt")
     with pytest.raises(FileNotFoundError):
         client.read_text(f"s3://{S3_BUCKET}/nonexistent-blob.txt")
@@ -124,6 +125,92 @@ def test_s3client_get_set_metadata(testdir):
     assert metadata.get("Metadata", {})["custom-key"] == "custom-value"
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"symlink_target": "s3://bucket/target.txt"},
+        {"symlink-target": "s3://bucket/target.txt"},
+        {"symlink_target": "s3://bucket/target.txt", "symlink-target": "s3://bucket/target.txt"},
+    ],
+    ids=["legacy-only", "hyphen-only", "both-equal"],
+)
+def test_s3client_set_metadata_writes_both_symlink_keys(testdir, metadata):
+    """Rewriting metadata always leaves both symlink spellings agreeing on disk."""
+    client = S3Client()
+    path = f"{testdir}/rewritten_symlink"
+    client.touch(path)
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert client.readlink(path) == "s3://bucket/target.txt"
+
+
+def test_s3client_set_metadata_prefers_hyphen_on_conflict(testdir):
+    """Conflicting spellings are reconciled to the hyphen key, which readlink prefers."""
+    client = S3Client()
+    path = f"{testdir}/conflicting_symlink"
+    client.touch(path)
+
+    client.set_metadata(
+        path, {"symlink-target": "s3://bucket/new.txt", "symlink_target": "s3://bucket/old.txt"}
+    )
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/new.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/new.txt"
+    assert client.readlink(path) == "s3://bucket/new.txt"
+
+
+def test_s3client_set_metadata_does_not_invent_a_symlink(testdir):
+    """Plain metadata stays plain, and the caller's dict is never mutated."""
+    client = S3Client()
+    path = f"{testdir}/plain_metadata"
+    client.touch(path)
+    metadata = {"custom-key": "v"}
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta == {"custom-key": "v"}
+    assert "symlink-target" not in user_meta
+    assert "symlink_target" not in user_meta
+    assert not client.is_symlink(path)
+    assert metadata == {"custom-key": "v"}
+
+
+def test_s3client_set_metadata_preserves_custom_keys(testdir):
+    """A custom key alongside a symlink key survives, and the caller's dict is unchanged."""
+    client = S3Client()
+    path = f"{testdir}/custom_plus_symlink"
+    client.touch(path)
+    metadata = {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["custom-key"] == "custom-value"
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert metadata == {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+
+def test_s3client_set_metadata_presence_not_truthiness(testdir):
+    """An empty-string target still counts as present and is mirrored."""
+    client = S3Client()
+    path = f"{testdir}/empty_symlink"
+    client.touch(path)
+
+    client.set_metadata(path, {"symlink_target": ""})
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert "symlink-target" in user_meta
+    assert user_meta["symlink-target"] == ""
+    assert user_meta["symlink_target"] == ""
+
+
 def test_s3client_symlink(testdir):
     """Test creating and reading a symlink using S3Client."""
     client = S3Client()
@@ -156,6 +243,72 @@ def test_s3client_symlink(testdir):
     resolved_path = client.readlink(symlink_path)
     assert resolved_path == f"{testdir}/target_blob.txt"
     assert client.read_bytes(resolved_path) == data
+
+
+def test_s3client_symlink_writes_both_metadata_keys(testdir, monkeypatch):
+    """New symlinks expose metadata readable by current and legacy clients."""
+    client = S3Client()
+    path = f"{testdir}/both-keys-link"
+    target = f"{testdir}/target.txt"
+    sent = {}
+    real_put_object = client._client.put_object
+
+    def record_put_object(**kwargs):
+        sent.update(kwargs)
+        return real_put_object(**kwargs)
+
+    monkeypatch.setattr(client._client, "put_object", record_put_object)
+    client.symlink_to(path, target)
+
+    assert sent["Metadata"] == {"symlink-target": target, "symlink_target": target}
+    assert client.is_symlink(path)
+    assert client.readlink(path) == target
+
+
+def test_s3client_legacy_symlink_metadata(monkeypatch):
+    """Legacy S3 symlinks written with underscore symlink_target still resolve."""
+    assert S3Client.symlink_target_metaname == "symlink-target"
+    client = S3Client()
+
+    # Absolute legacy target
+    monkeypatch.setattr(
+        client,
+        "get_metadata",
+        lambda path: {"Metadata": {"symlink_target": "s3://bucket/target.txt"}},
+    )
+    assert client.is_symlink("s3://bucket/dir/link.txt") is True
+    assert client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/target.txt"
+
+    # Relative legacy target
+    monkeypatch.setattr(
+        client,
+        "get_metadata",
+        lambda path: {"Metadata": {"symlink_target": "target.txt"}},
+    )
+    assert client.is_symlink("s3://bucket/dir/link.txt") is True
+    assert client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/dir/target.txt"
+
+    # Current hyphenated key takes precedence when both are present
+    monkeypatch.setattr(
+        client,
+        "get_metadata",
+        lambda path: {
+            "Metadata": {
+                "symlink-target": "s3://bucket/new.txt",
+                "symlink_target": "s3://bucket/old.txt",
+            }
+        },
+    )
+    assert client.readlink("s3://bucket/dir/link.txt") == "s3://bucket/new.txt"
+
+    # Precedence is by presence, not truthiness: `or` would return the legacy target.
+    monkeypatch.setattr(
+        client,
+        "get_metadata",
+        lambda path: {"Metadata": {"symlink-target": "", "symlink_target": "old.txt"}},
+    )
+    with pytest.raises(ValueError):
+        client.readlink("s3://bucket/dir/link.txt")
 
 
 def test_s3client_glob(testdir):
@@ -255,6 +408,48 @@ def test_s3client_rename(testdir):
     assert content == data
 
 
+def test_s3client_rename_succeeds_when_head_object_is_denied(testdir, monkeypatch):
+    """Rename can proceed when HeadObject is denied but copy/delete are allowed."""
+    client = S3Client()
+    source = f"{testdir}/head-denied-source.txt"
+    target = f"{testdir}/head-denied-target.txt"
+    client.write_bytes(source, b"rename me")
+
+    def deny_head_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "HeadObject"
+        )
+
+    monkeypatch.setattr(client._client, "head_object", deny_head_object)
+    PanPath(source, client=client).rename(target)
+
+    assert client.read_bytes(target) == b"rename me"
+
+
+def test_s3client_rename_markerless_directory(testdir):
+    """A prefix-only directory has no marker; rename must still move it."""
+    client = S3Client()
+    source = f"{testdir}/markerless"
+    target = f"{testdir}/renamed"
+    client.write_bytes(f"{source}/a.txt", b"data")
+
+    source_path = PanPath(source)
+    assert source_path.is_dir()
+    assert not source_path.exists()  # prefix-only: no directory marker object
+
+    source_path.rename(target)
+
+    assert not source_path.is_dir()
+    assert [item.name for item in PanPath(target).iterdir()] == ["a.txt"]
+    assert PanPath(f"{target}/a.txt").read_bytes() == b"data"
+
+
+def test_s3client_rename_missing_path_raises(testdir):
+    """A genuinely missing rename source still raises FileNotFoundError."""
+    with pytest.raises(FileNotFoundError):
+        PanPath(f"{testdir}/missing").rename(f"{testdir}/renamed-missing")
+
+
 def test_s3client_rmdir(testdir):
     """Test removing a directory using S3Client."""
     client = S3Client()
@@ -304,6 +499,25 @@ def test_s3client_rmtree(testdir):
     # Verify they no longer exist
     for name in blob_names:
         assert not client.exists(f"{dirpath}/{name}")
+
+
+def test_s3client_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = S3Client()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        client.write_bytes(f"{path}/keep.txt", data)
+
+    client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not client.exists(f"{target}/keep.txt")
+    assert not client.is_dir(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert client.read_bytes(f"{path}/keep.txt") == data
 
 
 def test_s3client_copy(testdir):

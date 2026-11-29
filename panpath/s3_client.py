@@ -21,10 +21,34 @@ except ImportError:
     ClientError = Exception
 
 
+def _normalise_symlink_metadata(
+    metadata: dict[str, str], current: str, legacy: str
+) -> dict[str, str]:
+    """Mirror the S3 symlink target across both key spellings.
+
+    ``set_metadata`` replaces the whole user-metadata dict, so a caller passing
+    only one spelling would leave the object unreadable by the other
+    generation of clients. Presence, not truthiness, decides -- matching
+    ``readlink``'s precedence -- and the current (hyphenated) key wins a
+    conflict. Never invents a symlink, and never mutates the caller's dict.
+    """
+    normalised = dict(metadata)
+    if current in normalised:
+        normalised[legacy] = normalised[current]
+    elif legacy in normalised:
+        normalised[current] = normalised[legacy]
+    return normalised
+
+
 class S3Client(SyncClient):
     """Synchronous S3 client implementation using boto3."""
 
     prefix = ("s3",)
+    # User metadata travels as HTTP headers, and headers with underscores are
+    # silently dropped by many servers (moto, proxies, nginx). Use a hyphen for
+    # writes, and fall back to the legacy underscore key on reads.
+    symlink_target_metaname = "symlink-target"
+    _legacy_symlink_target_metaname = "symlink_target"
 
     def __init__(self, **kwargs: Any):
         """Initialize S3 client.
@@ -39,7 +63,6 @@ class S3Client(SyncClient):
                 extra="s3",
             )
         self._client = boto3.client("s3", **kwargs)
-        self._resource = boto3.resource("s3", **kwargs)
 
     def exists(self, path: str) -> bool:
         """Check if S3 object exists."""
@@ -282,7 +305,11 @@ class S3Client(SyncClient):
             Bucket=bucket,
             Key=key,
             CopySource={"Bucket": bucket, "Key": key},
-            Metadata=metadata,
+            Metadata=_normalise_symlink_metadata(
+                metadata,
+                self.__class__.symlink_target_metaname,
+                self.__class__._legacy_symlink_target_metaname,
+            ),
             MetadataDirective="REPLACE",
         )
 
@@ -297,7 +324,11 @@ class S3Client(SyncClient):
         """
         try:
             metadata = self.get_metadata(path)
-            return self.__class__.symlink_target_metaname in metadata.get("Metadata", {})
+            user_meta: Any = metadata.get("Metadata", {})
+            return (
+                self.__class__.symlink_target_metaname in user_meta
+                or self.__class__._legacy_symlink_target_metaname in user_meta
+            )
         except FileNotFoundError:
             return False
 
@@ -311,9 +342,12 @@ class S3Client(SyncClient):
             Symlink target path
         """
         metadata = self.get_metadata(path)
-        target = metadata.get("Metadata", {}).get(  # type: ignore[union-attr, call-overload]
-            self.__class__.symlink_target_metaname
-        )
+        user_meta: Any = metadata.get("Metadata", {})
+        # Prefer the current key explicitly; `or` would fall back on an empty value.
+        if self.__class__.symlink_target_metaname in user_meta:
+            target = user_meta[self.__class__.symlink_target_metaname]
+        else:
+            target = user_meta.get(self.__class__._legacy_symlink_target_metaname)
         if not target:
             raise ValueError(f"Not a symlink: {path!r}")
 
@@ -333,12 +367,16 @@ class S3Client(SyncClient):
         """
         bucket, key = self.__class__._parse_path(path)
 
-        # Create empty object with symlink metadata
+        # Create empty object with symlink metadata. Write the legacy key too so
+        # 0.4.12 clients (which read only symlink_target) can resolve the link.
         self._client.put_object(
             Bucket=bucket,
             Key=key,
             Body=b"",
-            Metadata={self.__class__.symlink_target_metaname: target},
+            Metadata={
+                self.__class__.symlink_target_metaname: target,
+                self.__class__._legacy_symlink_target_metaname: target,
+            },
         )
 
     def glob(self, path: str, pattern: str) -> Iterator[str]:
@@ -475,14 +513,32 @@ class S3Client(SyncClient):
             src: Source S3 path
             dst: Target S3 path
         """
-        # Copy to new location
         src_bucket, src_key = self.__class__._parse_path(src)
         tgt_bucket, tgt_key = self.__class__._parse_path(dst)
 
+        try:
+            response = self._client.list_objects_v2(
+                Bucket=src_bucket, Prefix=src_key, MaxKeys=1
+            )
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            if code not in ("403", "AccessDenied", "Forbidden"):
+                raise
+        else:
+            if not any(obj["Key"] == src_key for obj in response.get("Contents", [])):
+                raise FileNotFoundError(f"Source not found: {src}")
+
         # Copy object
-        self._client.copy_object(
-            Bucket=tgt_bucket, Key=tgt_key, CopySource={"Bucket": src_bucket, "Key": src_key}
-        )
+        try:
+            self._client.copy_object(
+                Bucket=tgt_bucket, Key=tgt_key, CopySource={"Bucket": src_bucket, "Key": src_key}
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NoSuchBucket"):
+                raise FileNotFoundError(f"Source not found: {src}") from e
+            raise
 
         # Delete source
         self._client.delete_object(Bucket=src_bucket, Key=src_key)
@@ -631,7 +687,7 @@ class S3SyncFileHandle(SyncFileHandle):
         return self._client.get_object(Bucket=self._bucket, Key=self._blob)["Body"]
 
     @classmethod
-    def _expception_as_filenotfound(cls, exception: Exception) -> bool:
+    def _exception_as_filenotfound(cls, exception: Exception) -> bool:
         """Check if exception corresponds to FileNotFoundError."""
         if isinstance(exception, ClientError):
             error_code = exception.response.get("Error", {}).get("Code")

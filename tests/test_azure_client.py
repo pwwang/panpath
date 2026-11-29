@@ -3,9 +3,6 @@ import sys
 from azure.storage.blob import BlobServiceClient
 from panpath.azure_client import AzureBlobClient
 
-# skip the tests for now
-pytest.skip("Azure Blob Storage tests are skipped for now", allow_module_level=True)
-
 
 @pytest.fixture
 def testdir(request):
@@ -269,6 +266,19 @@ def test_azureblobclient_rename(testdir):
         client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
 
 
+def test_azureblobclient_rename_succeeds_when_exists_is_denied(testdir, monkeypatch):
+    """Rename does not rely on exists(), which reports denied probes as False."""
+    client = AzureBlobClient()
+    source_path = f"{testdir}/exists-denied-source.txt"
+    target_path = f"{testdir}/exists-denied-target.txt"
+    client.write_bytes(source_path, b"rename me")
+
+    monkeypatch.setattr(client, "exists", lambda path: False)
+    client.rename(source_path, target_path)
+
+    assert client.read_bytes(target_path) == b"rename me"
+
+
 def test_azureblobclient_rmdir(testdir):
     """Test removing a blob using AzureBlobClient."""
     client = AzureBlobClient()
@@ -327,6 +337,27 @@ def test_azureblobclient_rmtree(testdir):
 
     # Removing non-existent directory should not raise error
     client.rmtree(dirpath, ignore_errors=True)
+
+
+def test_azureblobclient_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = AzureBlobClient()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    client.mkdir(target, exist_ok=True)
+    client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        client.mkdir(path, exist_ok=True)
+        client.write_bytes(f"{path}/keep.txt", data)
+
+    client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not client.exists(f"{target}/keep.txt")
+    assert not client.exists(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert client.read_bytes(f"{path}/keep.txt") == data
 
 
 def test_azureblobclient_copy(testdir):

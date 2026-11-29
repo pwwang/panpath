@@ -3,9 +3,7 @@ import sys
 from panpath.exceptions import NoStatError
 from panpath.gs_client import GSClient
 
-
-# Get GCS bucket from environment or use default
-GCS_BUCKET = "handy-buffer-287000.appspot.com"
+from .conftest import GCS_BUCKET
 
 
 @pytest.fixture
@@ -290,6 +288,23 @@ def test_gsclient_rename(testdir):
     content = client.read_bytes(target_path)
     assert content == data
 
+    # Rename non-existent blob
+    with pytest.raises(FileNotFoundError):
+        client.rename(f"{testdir}/nonexistent_blob.txt", f"{testdir}/new_blob.txt")
+
+
+def test_gsclient_rename_succeeds_when_exists_is_denied(testdir, monkeypatch):
+    """Rename does not rely on exists(), which reports denied probes as False."""
+    client = GSClient()
+    source_path = f"{testdir}/exists-denied-source.txt"
+    target_path = f"{testdir}/exists-denied-target.txt"
+    client.write_bytes(source_path, b"rename me")
+
+    monkeypatch.setattr(client, "exists", lambda path: False)
+    client.rename(source_path, target_path)
+
+    assert client.read_bytes(target_path) == b"rename me"
+
 
 def test_gsclient_list_dir(testdir):
     """Test listing directory contents using GSClient."""
@@ -425,6 +440,27 @@ def test_gsclient_rmtree(testdir):
     client.rmtree(dir_path)
     assert not client.exists(f"{dir_path}/file1.txt")
     assert not client.exists(f"{dir_path}/subdir/file2.txt")
+
+
+def test_gsclient_rmtree_keeps_sibling_prefixes(testdir):
+    """rmtree('.../data') must not delete '.../data-archive' or '.../database'."""
+    client = GSClient()
+    target = f"{testdir}/data"
+    siblings = {f"{testdir}/data-archive": b"archive", f"{testdir}/database": b"db"}
+    client.mkdir(target, exist_ok=True)
+    client.write_bytes(f"{target}/keep.txt", b"target")
+    for path, data in siblings.items():
+        client.mkdir(path, exist_ok=True)
+        client.write_bytes(f"{path}/keep.txt", data)
+
+    client.rmtree(target)
+
+    # The requested tree is gone...
+    assert not client.exists(f"{target}/keep.txt")
+    assert not client.exists(target)
+    # ...and its string-prefix siblings still hold their objects.
+    for path, data in siblings.items():
+        assert client.read_bytes(f"{path}/keep.txt") == data
 
 
 def test_gsclient_copytree(testdir):

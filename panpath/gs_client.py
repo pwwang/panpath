@@ -457,7 +457,10 @@ class GSClient(SyncClient):
         src_blob = src_bucket.blob(src_blob_name)
 
         # Copy blob
-        src_bucket.copy_blob(src_blob, tgt_bucket, tgt_blob_name)
+        try:
+            src_bucket.copy_blob(src_blob, tgt_bucket, tgt_blob_name)
+        except NotFound as e:
+            raise FileNotFoundError(f"Source not found: {src}") from e
 
         # Delete source
         src_blob.delete()
@@ -517,7 +520,7 @@ class GSClient(SyncClient):
             blobs = list(bucket.list_blobs(prefix=prefix))
 
             # Delete all blobs with this prefix
-            def _blobs_delete():
+            def _blobs_delete() -> None:
                 for blob in blobs:
                     blob.delete()
 
@@ -609,7 +612,7 @@ class GSSyncFileHandle(SyncFileHandle):
         self._blob: storage.Blob = self._client.bucket(self._bucket).blob(self._blob)
 
     @classmethod
-    def _expception_as_filenotfound(cls, exception: Exception) -> bool:  # pragma: no cover
+    def _exception_as_filenotfound(cls, exception: Exception) -> bool:  # pragma: no cover
         """Check if exception is GCS NotFound and convert to FileNotFoundError."""
         # FileNotFoundError already raised in __init__
         return isinstance(exception, NotFound)
@@ -634,7 +637,7 @@ class GSSyncFileHandle(SyncFileHandle):
     def _create_stream(self) -> None:
         """Create streaming reader/writer."""
         if not self._blob.exists():
-            raise NotFound(f"Blob {self._blob.name} not found")
+            raise FileNotFoundError(f"Blob {self._blob.name} not found")
         return self._blob.open("rb")  # type: ignore[no-any-return]
 
     def _upload(self, data: Union[bytes, str]) -> None:

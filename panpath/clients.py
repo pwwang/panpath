@@ -10,6 +10,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Set,
     Tuple,
     Union,
     Awaitable,
@@ -17,6 +18,51 @@ from typing import (
 
 import re
 import warnings
+import weakref
+
+# Per-event-loop registry of AsyncClient instances with open SDK clients.
+# Values are strong so loop shutdown can still close them; clients therefore
+# must not hold their loop strongly or the weak key would never die.
+_LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Set[AsyncClient]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _register_loop_cleanup(loop: asyncio.AbstractEventLoop, client: "AsyncClient") -> None:
+    """Register an AsyncClient to be closed before ``loop`` shuts down."""
+    try:
+        clients = _LOOP_CLIENTS.get(loop)
+    except TypeError:  # pragma: no cover - non-weakrefable custom loop
+        return
+
+    if clients is None:
+        clients = set()
+        _LOOP_CLIENTS[loop] = clients
+        original_shutdown = loop.shutdown_asyncgens
+        loop_ref = weakref.ref(loop)
+
+        async def _shutdown_with_cleanup() -> None:
+            current_loop = loop_ref()
+            pending = (
+                list(_LOOP_CLIENTS.pop(current_loop, ())) if current_loop is not None else []
+            )
+            for active in pending:
+                try:
+                    # Loop-scoped: teardown of this loop must not close another
+                    # loop's cached client.
+                    if current_loop is not None:
+                        await active._close_loop(current_loop)
+                except Exception:  # pragma: no cover
+                    pass
+            await original_shutdown()
+
+        try:
+            loop.shutdown_asyncgens = _shutdown_with_cleanup  # type: ignore[method-assign]
+        except (AttributeError, TypeError):  # pragma: no cover - immutable custom loop
+            _LOOP_CLIENTS.pop(loop, None)
+            return
+
+    clients.add(client)
 
 
 class Client(ABC):
@@ -201,12 +247,199 @@ class SyncClient(Client, ABC):
         return f"{path}/{target}"  # pragma: no cover
 
 
-class AsyncClient(Client, ABC):
-    """Base class for asynchronous cloud storage clients."""
+class _ClientCreationRetry(Exception):
+    """Signal that a created SDK client was invalidated before publication."""
 
-    @abstractmethod
+
+class _ClientSlot:
+    """Per-loop cache entry: the loop's SDK client and any pending creation task."""
+
+    __slots__ = ("client", "task")
+
+    def __init__(self) -> None:
+        self.client: Any = None
+        self.task: Optional["asyncio.Task[Any]"] = None
+
+
+class AsyncClient(Client, ABC):
+    """Base class for asynchronous cloud storage clients.
+
+    SDK clients are cached per event loop, so concurrent first use from two
+    loops builds one client per loop and neither loop's teardown closes the
+    other loop's client. The slot map is keyed weakly so a loop stays
+    collectable once nothing else references it.
+    """
+
+    _slots: Optional[
+        "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ClientSlot]"
+    ] = None
+    _close_epoch: int = 0
+
+    def __init__(self) -> None:
+        self._slots = weakref.WeakKeyDictionary()
+        self._close_epoch = 0
+
+    def _loop_slots(self) -> "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ClientSlot]":
+        """Return the per-loop slot map, creating it for subclasses that skip ``__init__``."""
+        slots = self._slots
+        if slots is None:
+            slots = self._slots = weakref.WeakKeyDictionary()
+        return slots
+
+    @property
+    def _client(self) -> Any:
+        """Read-only view of the running loop's cached SDK client, if any."""
+        slots = self._slots
+        if not slots:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - no loop, nothing cached for it
+            return None
+        slot = slots.get(loop)
+        return None if slot is None else slot.client
+
+    @property
+    def _client_task(self) -> Optional["asyncio.Task[Any]"]:
+        """Read-only view of the running loop's in-flight creation task, if any."""
+        slots = self._slots
+        if not slots:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - no loop, nothing cached for it
+            return None
+        slot = slots.get(loop)
+        return None if slot is None else slot.task
+
+    async def _create_client(self) -> Any:
+        """Create a new underlying async SDK client."""
+        raise NotImplementedError  # pragma: no cover
+
+    async def _create_and_cache(
+        self, loop: asyncio.AbstractEventLoop, slot: _ClientSlot, epoch: int
+    ) -> Any:
+        """Create the underlying SDK client and publish it in ``slot``."""
+        task = asyncio.current_task()
+        try:
+            client = await self._create_client()
+        finally:
+            if slot.task is task:
+                slot.task = None
+        if self._close_epoch != epoch or self._loop_slots().get(loop) is not slot:
+            # close() or loop teardown discarded this slot mid-creation; the
+            # client must never be handed out. Shield the close so cancelling
+            # this task cannot leak the invalidated client, then signal a
+            # retry so a later _get_client() builds a live client instead.
+            await asyncio.shield(self._close_client(client))
+            raise _ClientCreationRetry
+        if slot.client is not None:
+            # Another creator won the publish race; close ours, hand out theirs.
+            await asyncio.shield(self._close_client(client))
+            return slot.client
+        slot.client = client
+        _register_loop_cleanup(loop, self)
+        return client
+
+    async def _close_client(self, client: Any) -> None:
+        """Close the underlying async SDK client."""
+        await client.close()
+
+    async def _close_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Close only ``loop``'s cached SDK client (called during loop shutdown)."""
+        slots = self._slots
+        if not slots:
+            return
+        slot = slots.pop(loop, None)
+        if slot is None:
+            return
+        slot.task = None
+        client = slot.client
+        slot.client = None
+        if client is not None:
+            await self._close_client(client)
+
+    def _is_client_closed(self, client: Any) -> bool:
+        """Check whether the underlying SDK client has already been closed."""
+        return False  # pragma: no cover
+
+    def _unregister_cleanup(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Remove this client from ``loop``'s cleanup registry."""
+        clients = _LOOP_CLIENTS.get(loop)
+        if clients is not None:
+            clients.discard(self)
+
+    async def _get_client(self) -> Any:
+        """Get or create the underlying async SDK client for the running loop."""
+        loop = asyncio.get_running_loop()
+        slots = self._loop_slots()
+        for _ in range(3):
+            slot = slots.get(loop)
+            if slot is None:
+                slot = _ClientSlot()
+                slots[loop] = slot
+            client = slot.client
+            if client is not None and self._is_client_closed(client):
+                # Cached client was closed out from under us; replace it.
+                slot.client = None
+                self._unregister_cleanup(loop)
+                try:
+                    await self._close_client(client)
+                except Exception:
+                    pass
+                client = None
+            if client is not None:
+                return client
+
+            epoch = self._close_epoch
+            task = slot.task
+            if task is None or task.done():
+                task = loop.create_task(self._create_and_cache(loop, slot, epoch))
+                if not task.done():
+                    slot.task = task
+            try:
+                # Shielded: one waiter's cancellation must not cancel the
+                # shared creation out from under the others.
+                created = await asyncio.shield(task)
+            except _ClientCreationRetry:
+                # close() invalidated the creation mid-flight; retry or take
+                # whatever live client is cached now.
+                continue
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise RuntimeError("client creation was cancelled") from None
+                raise
+            if slot.client is created and not self._is_client_closed(created):
+                return created
+        raise RuntimeError("client closed during creation")
+
     async def close(self) -> None:
         """Close any open connections/resources."""
+        self._close_epoch += 1
+        slots = self._slots
+        if not slots:
+            return
+        try:
+            running: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - always awaited from a loop
+            running = None
+        for loop, slot in list(slots.items()):
+            slots.pop(loop, None)
+            slot.task = None
+            client = slot.client
+            if client is None:
+                continue
+            slot.client = None
+            self._unregister_cleanup(loop)
+            if loop is running:
+                await self._close_client(client)
+            elif not loop.is_closed() and loop.is_running():
+                coro = self._close_client(client)
+                try:
+                    asyncio.run_coroutine_threadsafe(coro, loop)
+                except Exception:  # pragma: no cover
+                    coro.close()
+            # A closed or stopped loop cannot run close(); its client is dropped.
 
     @abstractmethod
     async def exists(self, path: str) -> bool:
@@ -360,6 +593,14 @@ class AsyncFileHandle(ABC):
     the provider's specific streaming capabilities.
     """
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # 0.4.12 subclasses implement only the legacy spelling; satisfy the
+        # abstract hook from it, but leave a subclass implementing neither broken.
+        legacy = cls.__dict__.get("_expception_as_filenotfound")
+        if legacy is not None and "_exception_as_filenotfound" not in cls.__dict__:
+            cls._exception_as_filenotfound = legacy  # type: ignore[method-assign]
+
     def __init__(
         self,
         client_factory: Callable[[], Awaitable[Any]],
@@ -418,8 +659,13 @@ class AsyncFileHandle(ABC):
 
     @classmethod
     @abstractmethod
-    def _expception_as_filenotfound(cls, exception: Exception) -> bool:
+    def _exception_as_filenotfound(cls, exception: Exception) -> bool:
         """Check if exception indicates 'file not found'."""
+
+    @classmethod
+    def _expception_as_filenotfound(cls, exception: Exception) -> bool:
+        """Deprecated 0.4.12 spelling; delegates to ``_exception_as_filenotfound``."""
+        return cls._exception_as_filenotfound(exception)
 
     @abstractmethod
     async def _create_stream(self) -> Any:
@@ -497,7 +743,7 @@ class AsyncFileHandle(ABC):
             try:
                 self._stream = await self._create_stream()
             except Exception as e:
-                if self.__class__._expception_as_filenotfound(e):
+                if self.__class__._exception_as_filenotfound(e):
                     raise FileNotFoundError(
                         f"File not found: {self._prefix}://{self._bucket}/{self._blob}"
                     ) from None
@@ -767,6 +1013,14 @@ class SyncFileHandle(ABC):
     the provider's specific streaming capabilities.
     """
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # 0.4.12 subclasses implement only the legacy spelling; satisfy the
+        # abstract hook from it, but leave a subclass implementing neither broken.
+        legacy = cls.__dict__.get("_expception_as_filenotfound")
+        if legacy is not None and "_exception_as_filenotfound" not in cls.__dict__:
+            cls._exception_as_filenotfound = legacy  # type: ignore[method-assign]
+
     def __init__(
         self,
         client: Any,
@@ -823,8 +1077,13 @@ class SyncFileHandle(ABC):
 
     @classmethod
     @abstractmethod
-    def _expception_as_filenotfound(cls, exception: Exception) -> bool:
+    def _exception_as_filenotfound(cls, exception: Exception) -> bool:
         """Check if exception indicates 'file not found'."""
+
+    @classmethod
+    def _expception_as_filenotfound(cls, exception: Exception) -> bool:
+        """Deprecated 0.4.12 spelling; delegates to ``_exception_as_filenotfound``."""
+        return cls._exception_as_filenotfound(exception)
 
     @abstractmethod
     def _create_stream(self) -> Any:
@@ -909,7 +1168,7 @@ class SyncFileHandle(ABC):
             try:
                 self._stream = self._create_stream()
             except Exception as e:
-                if self.__class__._expception_as_filenotfound(e):
+                if self.__class__._exception_as_filenotfound(e):
                     raise FileNotFoundError(
                         f"File not found: {self._prefix}://{self._bucket}/{self._blob}"
                     ) from None
@@ -941,20 +1200,50 @@ class SyncFileHandle(ABC):
         if self._closed:
             raise ValueError("I/O operation on closed file")
 
+        # First, consume any buffered data
+        if self._read_buffer:
+            if size == -1:  # pragma: no cover
+                # Return all buffered data plus rest of stream
+                buffered = self._read_buffer
+                self._read_buffer = b"" if self._is_binary else ""
+                rest = self._stream_read(-1)
+                self._read_pos += len(rest)
+                self._eof = True
+                result: Union[str, bytes] = buffered + rest  # type: ignore
+                return result
+            else:
+                # Return from buffer first
+                if len(self._read_buffer) >= size:
+                    result_buf: Union[str, bytes] = self._read_buffer[:size]
+                    self._read_buffer = self._read_buffer[size:]
+                    return result_buf
+                else:  # pragma: no cover
+                    # Not enough in buffer, need to read more
+                    buffered = self._read_buffer
+                    self._read_buffer = b"" if self._is_binary else ""
+                    remaining = size - len(buffered)
+                    result_chunk = self._stream_read(remaining)
+                    if not result_chunk:
+                        self._eof = True
+                        return buffered
+                    self._read_pos += len(result_chunk)
+                    combined: Union[str, bytes] = buffered + result_chunk  # type: ignore
+                    return combined
+
         # No buffered data, read from stream
         if size == -1:
-            result = self._stream_read(-1)
-            self._read_pos += len(result)
+            result_stream = self._stream_read(-1)
+            self._read_pos += len(result_stream)
             self._eof = True
-            return result
+            return result_stream
         else:
-            result = self._stream_read(size)
-            if not result:  # pragma: no cover
+            result_stream = self._stream_read(size)
+            if not result_stream:  # pragma: no cover
                 self._eof = True
-                return result
+                return result_stream
 
-            self._read_pos += len(result)
-            return result
+            self._read_pos += len(result_stream)
+            return result_stream
 
     def readline(self, size: int = -1) -> Union[str, bytes]:
         """Read and return one line from the file."""
