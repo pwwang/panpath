@@ -2,12 +2,14 @@
 # pyright: reportPossiblyUnboundVariable=false
 
 import asyncio
+import fnmatch
 import os
+import re
 import shutil
 import sys
 import threading
 from pathlib import Path, PosixPath, WindowsPath
-from typing import Any, AsyncGenerator, Iterator, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, Callable, Iterator, List, Optional, Tuple, Union
 from panpath.base import PanPath
 from panpath.cloud import CloudPath
 from panpath.exceptions import MissingDependencyError
@@ -18,6 +20,230 @@ _ConcretePath = WindowsPath if os.name == "nt" else PosixPath
 # How many glob matches may be produced ahead of the async consumer.
 _GLOB_BUFFER = 16
 _GLOB_END = object()
+
+# pathlib's glob changed shape over the supported versions. Each flag below
+# selects the running interpreter's behaviour; the measurements behind them
+# are recorded in tests/test_audit_fixes.py.
+#
+# 3.13+: '**' matches zero or more segments and, as the last segment, yields
+#        files as well as directories.
+# before: '**' is the directory itself plus every real subdirectory, so a
+#        trailing '**' yields directories only.
+_STARSTAR_MATCHES_FILES = sys.version_info >= (3, 13)
+# 3.12+ matches a literal pattern segment against directory entries (so a
+# broken symlink matches); before that it calls exists() and follows the link.
+_LITERAL_MATCHES_BROKEN_LINKS = sys.version_info >= (3, 12)
+# Trailing slashes mean "directories only" from 3.11; before that the parser
+# silently drops them.
+_TRAILING_SLASH_IS_DIRONLY = sys.version_info >= (3, 11)
+
+# Characters pathlib treats as wildcards. Deliberately not fnmatch's set:
+# fnmatch also treats ']' specially, pathlib does not.
+_MAGIC = re.compile(r"[*?[]")
+
+
+def _has_magic(segment: str) -> bool:
+    return _MAGIC.search(segment) is not None
+
+
+def _match_everything(name: str) -> bool:
+    return True
+
+
+def _compile_segment(segment: str) -> Callable[[str], Any]:
+    """Compile one path component to a full-match matcher.
+
+    ``fnmatch.translate`` is what pathlib itself compiles, and a directory
+    entry name can never contain a path separator, so the extra separator
+    handling in newer pathlib's ``glob.translate`` is moot here.
+    """
+    if segment == "*":
+        return _match_everything
+    return re.compile(fnmatch.translate(segment)).match
+
+
+def _subdirs(directory: Path) -> List[Path]:
+    """Return the real (non-symlink) subdirectories of ``directory``.
+
+    Only names are collected, and the scandir handle is closed before the
+    caller recurses: an open handle per tree level would exhaust file
+    descriptors on deep trees (the reason pathlib materialises entries too).
+    """
+    found: List[Path] = []
+    try:
+        scandir_it = os.scandir(str(directory))
+    except OSError:
+        return found
+    with scandir_it:
+        for entry in scandir_it:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    found.append(directory / entry.name)
+            except OSError:
+                continue
+    return found
+
+
+def _iter_real_dirs(directory: Path) -> Iterator[Path]:
+    """Yield ``directory`` and every real (non-symlink) directory below it.
+
+    This is pathlib's definition of what a '**' segment expands to: symlinked
+    directories are never entered, which also makes symlink cycles harmless.
+    ``directory`` itself is yielded even when it is a symlink, matching
+    pathlib's explicit starting point.
+    """
+    yield directory
+    for child in _subdirs(directory):
+        yield from _iter_real_dirs(child)
+
+
+def _iter_entries_recursive(directory: Path) -> Iterator[Path]:
+    """Yield ``directory`` and all entries below it, not entering symlinks.
+
+    The 3.13+ definition of a trailing '**': every file and directory, with
+    symlinked directories yielded but not descended into.
+    """
+    yield directory
+    children = []
+    try:
+        scandir_it = os.scandir(str(directory))
+    except OSError:
+        return
+    with scandir_it:
+        for entry in scandir_it:
+            child = directory / entry.name
+            yield child
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(child)
+            except OSError:
+                continue
+    for child in children:
+        yield from _iter_entries_recursive(child)
+
+
+def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> Iterator["Path"]:
+    """Yield paths under ``directory`` matching ``parts[index:]``."""
+    part = parts[index]
+    last = index == len(parts) - 1
+
+    if part == "**":
+        if not last:
+            # Zero or more real directories; the rest of the pattern selects
+            # from each of them, so 'sub/**/*.txt' also matches directly
+            # inside 'sub/'. (Adjacent '**' parts were collapsed beforehand,
+            # as pathlib does.)
+            for start in _iter_real_dirs(directory):
+                yield from _select(start, parts, index + 1, trailing)
+        elif _STARSTAR_MATCHES_FILES:
+            if trailing:
+                # 3.13+ still honours a trailing slash: directories only.
+                for start in _iter_real_dirs(directory):
+                    yield start
+            else:
+                yield from _iter_entries_recursive(directory)
+        else:
+            for start in _iter_real_dirs(directory):
+                yield start
+        return
+
+    if _has_magic(part):
+        match = _compile_segment(part)
+        # A wildcard in a non-terminal position only descends into
+        # directories; note is_dir() follows symlinks, so '*/*.txt' does look
+        # inside a symlinked directory, exactly as pathlib's selectors do.
+        dir_only = not last or trailing
+        try:
+            scandir_it = os.scandir(str(directory))
+        except OSError:  # missing, or not a directory
+            return
+        with scandir_it:
+            if last:
+                for entry in scandir_it:
+                    try:
+                        if match(entry.name) and (
+                            not trailing or entry.is_dir()
+                        ):
+                            yield directory / entry.name
+                    except OSError:
+                        continue
+                return
+            # Collect this level's matching child names, then close the
+            # handle before recursing: one open descriptor per tree level
+            # would exhaust file descriptors on deep trees.
+            children = []
+            for entry in scandir_it:
+                try:
+                    if match(entry.name) and entry.is_dir():
+                        children.append(directory / entry.name)
+                except OSError:
+                    continue
+        for child in children:
+            yield from _select(child, parts, index + 1, trailing)
+        return
+
+    # Literal name: one stat instead of listing the directory.
+    child = directory / part
+    try:
+        if not last:
+            found = child.is_dir()
+        elif trailing:
+            found = os.path.isdir(child)
+        elif _LITERAL_MATCHES_BROKEN_LINKS:
+            found = os.path.lexists(child)
+        else:
+            found = os.path.exists(child)
+    except OSError:
+        found = False
+    if not found:
+        return
+    if last:
+        yield child
+    else:
+        yield from _select(child, parts, index + 1, trailing)
+
+
+def _scandir_glob(base: Path, pattern: str) -> Iterator[Path]:
+    """Yield ``base``-relative ``pattern`` matches, streaming from ``scandir``.
+
+    Match set and errors are those of ``base.glob(pattern)``; only the order
+    (which pathlib leaves unspecified anyway) and the memory profile differ.
+    Nothing proportional to the tree size is built: each pattern segment is
+    resolved by one ``os.scandir`` pass over one directory, and only the
+    directories on the current path are held open.
+    """
+    path = Path(pattern)
+    if path.anchor:
+        raise NotImplementedError("Non-relative patterns are unsupported")
+    # Path() parsing already drops '.' and empty components, as pathlib's
+    # glob parsing does; only a pattern of nothing but those is left empty.
+    parts = list(path.parts)
+    if not parts:
+        raise ValueError("Unacceptable pattern: {!r}".format(pattern))
+    if not _STARSTAR_MATCHES_FILES and any("**" in part and part != "**" for part in parts):
+        # 3.9-3.12 reject '**' embedded in a larger segment; 3.13+ treats it
+        # as an ordinary pair of wildcards.
+        raise ValueError("Invalid pattern: '**' can only be an entire path component")
+
+    # Consecutive '**' parts match exactly what one does; pathlib collapses
+    # them too (and de-duplicates on the versions that do not).
+    parts = [part for i, part in enumerate(parts) if part != "**" or i == 0 or parts[i - 1] != "**"]
+
+    trailing = (
+        _TRAILING_SLASH_IS_DIRONLY
+        and bool(pattern)
+        and pattern[-1] in (os.sep, os.altsep or os.sep)
+    )
+
+    # pathlib checks the starting point is a directory before selecting; a
+    # missing or non-directory base matches nothing, even for '**'.
+    try:
+        if not base.is_dir():
+            return
+    except OSError:
+        return
+    yield from _select(base, parts, 0, trailing)
+
 
 try:
     import aiofiles  # type: ignore[import-untyped]
@@ -249,19 +475,14 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         Yields:
             Matching LocalPath instances
         """
-        if not HAS_AIOFILES:
-            raise MissingDependencyError(
-                backend="async local paths",
-                package="aiofiles",
-                extra="all-async",
-            )
-
+        # No aiofiles gate: this method never calls aiofiles. The scandir walk
+        # runs on a worker thread purely to keep the event loop free of
+        # blocking syscalls, not because it needs aiofiles.
         if not pattern:
             raise ValueError("Unacceptable pattern: {!r}".format(pattern))
 
-        # aiofiles does not support globbing natively; walk with sync glob in a
-        # worker thread and hand matches over as they are produced. The semaphore
-        # bounds how far the producer may run ahead of the consumer.
+        # Walk in a producer thread that hands matches over one at a time. The
+        # semaphore bounds how far the producer may run ahead of the consumer.
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[Any] = asyncio.Queue()
         slots = threading.Semaphore(_GLOB_BUFFER)
@@ -270,7 +491,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         def _produce() -> None:
             try:
-                matches = self.glob(pattern)
+                matches = _scandir_glob(self, pattern)
                 try:
                     for match in matches:
                         if stop.is_set():
@@ -325,13 +546,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         Yields:
             Matching LocalPath instances
         """
-        if not HAS_AIOFILES:
-            raise MissingDependencyError(
-                backend="async local paths",
-                package="aiofiles",
-                extra="all-async",
-            )
-
+        # No aiofiles gate: like a_glob, this path never calls aiofiles.
         if not pattern:
             raise ValueError("Unacceptable pattern: {!r}".format(pattern))
 

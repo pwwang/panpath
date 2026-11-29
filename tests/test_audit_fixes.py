@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import tracemalloc
 import warnings
 import weakref
 
@@ -217,21 +218,25 @@ def _make_glob_tree(root, count):
 
 
 @pytest.mark.parametrize("method, pattern", [("a_glob", "**/*.txt"), ("a_rglob", "*.txt")])
-async def test_glob_takes_only_what_the_consumer_asks_for(tmp_path, method, pattern):
-    """One match then aclose() must not walk the whole tree."""
+async def test_glob_takes_only_what_the_consumer_asks_for(
+    tmp_path, method, pattern, monkeypatch
+):
+    """One match then aclose() must stop the walk within the buffer bound."""
     produced = []
     exhausted = threading.Event()
+    real_walk = local_path_module._scandir_glob
 
-    class _RecordingPath(LocalPath):
-        def glob(self, pattern, *args, **kwargs):
-            try:
-                for match in super().glob(pattern, *args, **kwargs):
-                    produced.append(match)
-                    yield match
-            finally:
-                exhausted.set()
+    def _recording_walk(base, pat):
+        try:
+            for match in real_walk(base, pat):
+                produced.append(match)
+                yield match
+        finally:
+            exhausted.set()
 
-    root = _RecordingPath(tmp_path / "tree")
+    monkeypatch.setattr(local_path_module, "_scandir_glob", _recording_walk)
+
+    root = LocalPath(tmp_path / "tree")
     _make_glob_tree(root, 400)
 
     agen = getattr(root, method)(pattern)
@@ -244,15 +249,17 @@ async def test_glob_takes_only_what_the_consumer_asks_for(tmp_path, method, patt
     assert len(produced) < 200, f"walked {len(produced)} of 400 matches for one result"
 
 
-async def test_a_glob_propagates_walk_errors(tmp_path):
-    """An error from the sync walk must surface in the consumer, after prior matches."""
+async def test_a_glob_propagates_walk_errors(tmp_path, monkeypatch):
+    """An error from the walk must surface in the consumer, after prior matches."""
+    real_select = local_path_module._select
 
-    class _ExplodingPath(LocalPath):
-        def glob(self, pattern, *args, **kwargs):
-            yield from super().glob(pattern, *args, **kwargs)
-            raise RuntimeError("walk failed")
+    def _exploding_select(*args, **kwargs):
+        yield from real_select(*args, **kwargs)
+        raise RuntimeError("walk failed")
 
-    root = _ExplodingPath(tmp_path / "boom")
+    monkeypatch.setattr(local_path_module, "_select", _exploding_select)
+
+    root = LocalPath(tmp_path / "boom")
     root.mkdir()
     (root / "a.txt").write_text("x")
 
@@ -260,6 +267,159 @@ async def test_a_glob_propagates_walk_errors(tmp_path):
     assert (await agen.__anext__()).name == "a.txt"
     with pytest.raises(RuntimeError, match="walk failed"):
         await agen.__anext__()
+
+
+def _make_differential_tree(root):
+    """Tree covering wildcards, literals, dotfiles, symlinks and nested dirs."""
+    for name, text in [
+        ("sub/deep/y.txt", "y"),
+        ("sub/deep/z.log", "z"),
+        ("sub/x.txt", "x"),
+        ("a/x.txt", "x"),
+        ("top.txt", "t"),
+        ("file_a.txt", "a"),
+        ("fx.txt", "f"),
+        ("a.txt", "a"),
+        ("ab.txt", "a"),
+        (".hidden", "h"),
+        (".hidden.txt", "h"),
+    ]:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (root / "broken.txt").symlink_to(root / "nope.txt")
+    (root / "flink.txt").symlink_to(root / "top.txt")
+    outside = root.parent / "outside"
+    (outside / "od").mkdir(parents=True, exist_ok=True)
+    (outside / "z.txt").write_text("z")
+    (outside / "od" / "w.txt").write_text("w")
+    (root / "dirlink").symlink_to(outside, target_is_directory=True)
+    (root / "loop").symlink_to(root, target_is_directory=True)
+
+
+GLOB_DIFFERENTIAL_PATTERNS = [
+    "*.txt",
+    "file_*.txt",
+    "sub/**/*.txt",
+    "**/*.txt",
+    "*/*.txt",
+    "sub/*",
+    "sub/x.txt",
+    "does/not/exist.txt",
+    "[fx]*.txt",
+    "?.txt",
+    "??.txt",
+    "*",
+    "**",
+    "sub/**",
+    "sub/",
+    "*/",
+    "sub/*/",
+    "**/*/",
+    "**/deep/*.txt",
+    "nope/../x.txt",
+    "broken.txt",
+    "dirlink/**/*.txt",
+    "*/**/*.txt",
+]
+
+
+@pytest.mark.parametrize("pattern", GLOB_DIFFERENTIAL_PATTERNS)
+async def test_a_glob_matches_pathlib(tmp_path, pattern):
+    """a_glob must yield exactly the set pathlib.Path.glob yields."""
+    root = LocalPath(tmp_path / "root")
+    _make_differential_tree(root)
+
+    expected = set(root.glob(pattern))
+    actual = {p async for p in root.a_glob(pattern)}
+
+    assert actual == expected
+
+
+@pytest.mark.parametrize("pattern", ["*.txt", "**", "dirlink/*.txt"])
+async def test_a_rglob_matches_pathlib(tmp_path, pattern):
+    """a_rglob must yield exactly the set pathlib.Path.rglob yields."""
+    root = LocalPath(tmp_path / "root")
+    _make_differential_tree(root)
+
+    assert {p async for p in root.a_rglob(pattern)} == set(root.rglob(pattern))
+
+
+async def test_a_glob_does_not_follow_symlinked_directories(tmp_path):
+    """'**' must see a symlinked directory but never enter it (all versions).
+
+    Measured on 3.9/3.10/3.11/3.12/3.13/3.14: no pathlib version's '**'
+    descends into a symlinked directory, so neither does a_glob. A '*'
+    segment, which pathlib resolves with a plain is_dir(), does follow one.
+    """
+    root = LocalPath(tmp_path / "tree")
+    outside = tmp_path / "outside"
+    (outside / "od").mkdir(parents=True)
+    (outside / "z.txt").write_text("z")
+    (outside / "od" / "w.txt").write_text("w")
+    root.mkdir()
+    (root / "loop").symlink_to(root, target_is_directory=True)
+    (root / "dirlink").symlink_to(outside, target_is_directory=True)
+    (root / "top.txt").write_text("t")
+
+    for pattern in ("**/*.txt", "**", "**/"):
+        assert {p async for p in root.a_glob(pattern)} == set(root.glob(pattern))
+        assert "dirlink/z.txt" not in {
+            p.relative_to(root).as_posix() async for p in root.a_glob(pattern)
+        }
+
+    # A '*' segment is resolved with a plain is_dir(), which follows the
+    # link, so pathlib does look one level inside a symlinked directory.
+    one_level = {p async for p in root.a_glob("*/*.txt")}
+    assert one_level == set(root.glob("*/*.txt"))
+    assert {p.relative_to(root).as_posix() for p in one_level} == {
+        "dirlink/z.txt",
+        "loop/top.txt",
+    }
+
+
+def _make_wide_tree(root, count):
+    root.mkdir(parents=True)
+    for i in range(count):
+        sub = root / f"d{i % 10}"
+        sub.mkdir(exist_ok=True)
+        (sub / f"f{i}.txt").write_text("x")
+
+
+async def test_a_glob_allocates_constant_memory_before_first_match(tmp_path):
+    """Taking one match must not allocate memory proportional to the tree.
+
+    A small tree and one 100x larger must peak within a few KiB of each
+    other; the old eager source allocated ~200 B per file (5889 KiB for
+    30000 files, ~600 KiB for 3000).
+    """
+    small = LocalPath(tmp_path / "small")
+    _make_wide_tree(small, 300)
+    large = LocalPath(tmp_path / "large")
+    _make_wide_tree(large, 30000)
+
+    async def peak_before_first_match(root):
+        tracemalloc.start()
+        try:
+            agen = root.a_glob("**/*.txt")
+            try:
+                await agen.__anext__()
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                await agen.aclose()
+        finally:
+            tracemalloc.stop()
+
+    small_peak = await peak_before_first_match(small)
+    large_peak = await peak_before_first_match(large)
+
+    assert large_peak < 100 * 1024, f"peak before first match was {large_peak / 1024:.1f} KiB"
+    # 100x the tree must not mean meaningfully more allocation. Allow 32 KiB
+    # of slack for interpreter noise between the two runs.
+    assert large_peak - small_peak < 32 * 1024, (
+        f"300 files peaked at {small_peak / 1024:.1f} KiB but 30000 at "
+        f"{large_peak / 1024:.1f} KiB; memory still scales with the tree"
+    )
 
 
 async def test_a_resolve_and_a_copy_work_without_aiofiles(tmp_path, monkeypatch):
@@ -279,6 +439,18 @@ async def test_a_resolve_and_a_copy_work_without_aiofiles(tmp_path, monkeypatch)
         with pytest.raises(MissingDependencyError) as excinfo:
             await method()
         assert excinfo.value.package == "aiofiles"
+
+
+async def test_a_glob_and_a_rglob_work_without_aiofiles(tmp_path, monkeypatch):
+    """The scandir walk uses no aiofiles, so neither glob may gate on it."""
+    monkeypatch.setattr(local_path_module, "HAS_AIOFILES", False)
+
+    root = LocalPath(tmp_path / "root")
+    _make_glob_tree(root, 3)
+
+    expected = {root / f"d{i}" / f"f{i}.txt" for i in range(3)}
+    assert {p async for p in root.a_glob("*/*.txt")} == expected
+    assert {p async for p in root.a_rglob("*.txt")} == expected
 
 
 async def test_a_copy_honours_follow_symlinks(tmp_path):
