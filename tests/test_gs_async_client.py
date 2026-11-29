@@ -1,10 +1,25 @@
 import pytest
 import sys
+from aiohttp import RequestInfo
 from gcloud.aio.storage import Storage
+from gcloud.aio.storage.storage import ResponseError
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 from panpath.exceptions import NoStatError
 from panpath.gs_async_client import AsyncGSClient
 from .conftest import GCS_BUCKET
 from .utils import async_generator_to_list
+
+
+def _make_response_error(status: int, message: str = "") -> ResponseError:
+    request_info = RequestInfo(
+        URL("https://storage.googleapis.com/storage/v1/b/bucket/o/blob"),
+        "GET",
+        CIMultiDictProxy(CIMultiDict()),
+    )
+    err = ResponseError(request_info, (), status=status, message=message)
+    assert type(err) is ResponseError
+    return err
 
 
 @pytest.fixture
@@ -100,6 +115,88 @@ async def test_asyncgsclient_read_text():
         f"gs://{GCS_BUCKET}/readonly.txt", encoding="utf-8"
     )
     assert content == "123"
+
+
+async def test_asyncgsclient_read_bytes_maps_404_to_file_not_found(testdir, monkeypatch):
+    """404 responses on download map to FileNotFoundError chained from ResponseError."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/missing.txt"
+        storage = await client._get_client()
+
+        async def missing_download(*args, **kwargs):
+            raise _make_response_error(404, "Not Found")
+
+        monkeypatch.setattr(storage, "download", missing_download)
+        with pytest.raises(FileNotFoundError, match="GCS blob not found") as excinfo:
+            await client.read_bytes(path)
+        assert isinstance(excinfo.value.__cause__, ResponseError)
+        assert excinfo.value.__cause__.status == 404
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_asyncgsclient_read_bytes_raises_permission_error(testdir, monkeypatch, status):
+    """401/403 responses on download map to PermissionError chained from ResponseError."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/denied.txt"
+        await client.write_bytes(path, b"secret")
+        storage = await client._get_client()
+
+        async def denied_download(*args, **kwargs):
+            raise _make_response_error(status, "Access Denied")
+
+        monkeypatch.setattr(storage, "download", denied_download)
+        with pytest.raises(PermissionError, match="GCS access denied") as excinfo:
+            await client.read_bytes(path)
+        assert isinstance(excinfo.value.__cause__, ResponseError)
+        assert excinfo.value.__cause__.status == status
+
+
+async def test_asyncgsclient_read_bytes_reraises_server_error(testdir, monkeypatch):
+    """5xx ResponseError on download propagates unchanged with its status intact."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/server-error.txt"
+        storage = await client._get_client()
+
+        async def failing_download(*args, **kwargs):
+            raise _make_response_error(500, "Internal Server Error")
+
+        monkeypatch.setattr(storage, "download", failing_download)
+        with pytest.raises(ResponseError) as excinfo:
+            await client.read_bytes(path)
+        assert type(excinfo.value) is ResponseError
+        assert excinfo.value.status == 500
+
+
+async def test_asyncgsclient_read_bytes_reraises_none_status(testdir, monkeypatch):
+    """ResponseError with status=None degrades gracefully and re-raises unchanged."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/none-status.txt"
+        storage = await client._get_client()
+
+        async def failing_download(*args, **kwargs):
+            err = _make_response_error(500, "Unknown")
+            err.status = None  # type: ignore[assignment]
+            raise err
+
+        monkeypatch.setattr(storage, "download", failing_download)
+        with pytest.raises(ResponseError) as excinfo:
+            await client.read_bytes(path)
+        assert type(excinfo.value) is ResponseError
+        assert excinfo.value.status is None
+
+
+async def test_asyncgsclient_read_bytes_propagates_timeout_error(testdir, monkeypatch):
+    """Non-HTTP exceptions like TimeoutError on download propagate unchanged."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/timeout.txt"
+        storage = await client._get_client()
+
+        async def timeout_download(*args, **kwargs):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(storage, "download", timeout_download)
+        with pytest.raises(TimeoutError):
+            await client.read_bytes(path)
 
 
 async def test_asyncgsclient_mkdir(request):
@@ -506,6 +603,72 @@ async def test_asyncgsclient_delete(testdir):
     await client.mkdir(dirpath, exist_ok=True, parents=True)
     with pytest.raises(IsADirectoryError):
         await client.delete(dirpath)
+
+
+async def test_asyncgsclient_delete_maps_404_to_file_not_found(testdir, monkeypatch):
+    """404 responses on delete map to FileNotFoundError chained from ResponseError."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/missing_delete.txt"
+        storage = await client._get_client()
+
+        async def missing_delete(*args, **kwargs):
+            raise _make_response_error(404, "Not Found")
+
+        monkeypatch.setattr(storage, "delete", missing_delete)
+        with pytest.raises(FileNotFoundError, match="GCS blob not found") as excinfo:
+            await client.delete(path)
+        assert isinstance(excinfo.value.__cause__, ResponseError)
+        assert excinfo.value.__cause__.status == 404
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_asyncgsclient_delete_raises_permission_error(testdir, monkeypatch, status):
+    """401/403 responses on delete map to PermissionError chained from ResponseError."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/denied_delete.txt"
+        await client.write_bytes(path, b"secret")
+        storage = await client._get_client()
+
+        async def denied_delete(*args, **kwargs):
+            raise _make_response_error(status, "Access Denied")
+
+        monkeypatch.setattr(storage, "delete", denied_delete)
+        with pytest.raises(PermissionError, match="GCS access denied") as excinfo:
+            await client.delete(path)
+        assert isinstance(excinfo.value.__cause__, ResponseError)
+        assert excinfo.value.__cause__.status == status
+
+
+async def test_asyncgsclient_delete_reraises_server_error(testdir, monkeypatch):
+    """5xx ResponseError on delete propagates unchanged with its status intact."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/server_error_delete.txt"
+        await client.write_bytes(path, b"secret")
+        storage = await client._get_client()
+
+        async def failing_delete(*args, **kwargs):
+            raise _make_response_error(500, "Internal Server Error")
+
+        monkeypatch.setattr(storage, "delete", failing_delete)
+        with pytest.raises(ResponseError) as excinfo:
+            await client.delete(path)
+        assert type(excinfo.value) is ResponseError
+        assert excinfo.value.status == 500
+
+
+async def test_asyncgsclient_delete_propagates_timeout_error(testdir, monkeypatch):
+    """Non-HTTP exceptions like TimeoutError on delete propagate unchanged."""
+    async with AsyncGSClient() as client:
+        path = f"{testdir}/timeout_delete.txt"
+        await client.write_bytes(path, b"secret")
+        storage = await client._get_client()
+
+        async def timeout_delete(*args, **kwargs):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(storage, "delete", timeout_delete)
+        with pytest.raises(TimeoutError):
+            await client.delete(path)
 
 
 async def test_asyncgsclient_list_dir(testdir):
