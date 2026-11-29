@@ -166,10 +166,48 @@ def _patch_gcs_compose() -> None:
     )
 
 
+def _patch_s3_underscore_metadata() -> None:
+    """Keep ``x-amz-meta-*_*`` headers on the way into the S3 emulator.
+
+    Werkzeug's dev server discards every header whose name contains ``_``. Real
+    S3 keeps them, and the legacy ``symlink_target`` metadata key depends on
+    that, so without this the emulator cannot represent a legacy symlink at
+    all. Stash the dropped headers on the WSGI environ and merge them back in
+    for S3 requests.
+    """
+    from werkzeug.datastructures import Headers
+    from werkzeug.serving import WSGIRequestHandler
+    from moto.s3.responses import S3Response
+
+    environ_key = "panpath.s3.user_metadata"
+    original_make_environ = WSGIRequestHandler.make_environ
+
+    def make_environ(self):
+        environ = original_make_environ(self)
+        environ[environ_key] = [
+            (name, value)
+            for name, value in self.headers.items()
+            if name.lower().startswith("x-amz-meta-") and "_" in name
+        ]
+        return environ
+
+    original_setup_class = S3Response.setup_class
+
+    def setup_class(self, request, full_url, headers):
+        original_setup_class(self, request, full_url, headers)
+        dropped = request.environ.get(environ_key)
+        if dropped:
+            self.headers = Headers([*self.headers.items(), *dropped])
+
+    WSGIRequestHandler.make_environ = make_environ
+    S3Response.setup_class = setup_class  # type: ignore[method-assign]
+
+
 def _start_s3() -> None:
     import boto3
     from moto.server import ThreadedMotoServer
 
+    _patch_s3_underscore_metadata()
     marker_bucket = f"panpath-marker-{os.getpid()}"
 
     def start():

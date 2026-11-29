@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 
 from panpath.clients import AsyncClient, AsyncFileHandle
 from panpath.exceptions import MissingDependencyError, NoStatError
+from panpath.s3_client import _normalise_symlink_metadata
 
 if TYPE_CHECKING:
     import aioboto3  # type: ignore[import-untyped]
@@ -351,7 +352,11 @@ class AsyncS3Client(AsyncClient):
             Bucket=bucket,
             Key=key,
             CopySource={"Bucket": bucket, "Key": key},
-            Metadata=metadata,
+            Metadata=_normalise_symlink_metadata(
+                metadata,
+                self.__class__.symlink_target_metaname,
+                self.__class__._legacy_symlink_target_metaname,
+            ),
             MetadataDirective="REPLACE",
         )
 

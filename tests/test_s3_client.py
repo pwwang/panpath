@@ -125,6 +125,92 @@ def test_s3client_get_set_metadata(testdir):
     assert metadata.get("Metadata", {})["custom-key"] == "custom-value"
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"symlink_target": "s3://bucket/target.txt"},
+        {"symlink-target": "s3://bucket/target.txt"},
+        {"symlink_target": "s3://bucket/target.txt", "symlink-target": "s3://bucket/target.txt"},
+    ],
+    ids=["legacy-only", "hyphen-only", "both-equal"],
+)
+def test_s3client_set_metadata_writes_both_symlink_keys(testdir, metadata):
+    """Rewriting metadata always leaves both symlink spellings agreeing on disk."""
+    client = S3Client()
+    path = f"{testdir}/rewritten_symlink"
+    client.touch(path)
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert client.readlink(path) == "s3://bucket/target.txt"
+
+
+def test_s3client_set_metadata_prefers_hyphen_on_conflict(testdir):
+    """Conflicting spellings are reconciled to the hyphen key, which readlink prefers."""
+    client = S3Client()
+    path = f"{testdir}/conflicting_symlink"
+    client.touch(path)
+
+    client.set_metadata(
+        path, {"symlink-target": "s3://bucket/new.txt", "symlink_target": "s3://bucket/old.txt"}
+    )
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["symlink-target"] == "s3://bucket/new.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/new.txt"
+    assert client.readlink(path) == "s3://bucket/new.txt"
+
+
+def test_s3client_set_metadata_does_not_invent_a_symlink(testdir):
+    """Plain metadata stays plain, and the caller's dict is never mutated."""
+    client = S3Client()
+    path = f"{testdir}/plain_metadata"
+    client.touch(path)
+    metadata = {"custom-key": "v"}
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta == {"custom-key": "v"}
+    assert "symlink-target" not in user_meta
+    assert "symlink_target" not in user_meta
+    assert not client.is_symlink(path)
+    assert metadata == {"custom-key": "v"}
+
+
+def test_s3client_set_metadata_preserves_custom_keys(testdir):
+    """A custom key alongside a symlink key survives, and the caller's dict is unchanged."""
+    client = S3Client()
+    path = f"{testdir}/custom_plus_symlink"
+    client.touch(path)
+    metadata = {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+    client.set_metadata(path, metadata)
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert user_meta["custom-key"] == "custom-value"
+    assert user_meta["symlink-target"] == "s3://bucket/target.txt"
+    assert user_meta["symlink_target"] == "s3://bucket/target.txt"
+    assert metadata == {"custom-key": "custom-value", "symlink_target": "s3://bucket/target.txt"}
+
+
+def test_s3client_set_metadata_presence_not_truthiness(testdir):
+    """An empty-string target still counts as present and is mirrored."""
+    client = S3Client()
+    path = f"{testdir}/empty_symlink"
+    client.touch(path)
+
+    client.set_metadata(path, {"symlink_target": ""})
+
+    user_meta = client.get_metadata(path)["Metadata"]
+    assert "symlink-target" in user_meta
+    assert user_meta["symlink-target"] == ""
+    assert user_meta["symlink_target"] == ""
+
+
 def test_s3client_symlink(testdir):
     """Test creating and reading a symlink using S3Client."""
     client = S3Client()

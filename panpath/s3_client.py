@@ -21,6 +21,25 @@ except ImportError:
     ClientError = Exception
 
 
+def _normalise_symlink_metadata(
+    metadata: dict[str, str], current: str, legacy: str
+) -> dict[str, str]:
+    """Mirror the S3 symlink target across both key spellings.
+
+    ``set_metadata`` replaces the whole user-metadata dict, so a caller passing
+    only one spelling would leave the object unreadable by the other
+    generation of clients. Presence, not truthiness, decides -- matching
+    ``readlink``'s precedence -- and the current (hyphenated) key wins a
+    conflict. Never invents a symlink, and never mutates the caller's dict.
+    """
+    normalised = dict(metadata)
+    if current in normalised:
+        normalised[legacy] = normalised[current]
+    elif legacy in normalised:
+        normalised[current] = normalised[legacy]
+    return normalised
+
+
 class S3Client(SyncClient):
     """Synchronous S3 client implementation using boto3."""
 
@@ -286,7 +305,11 @@ class S3Client(SyncClient):
             Bucket=bucket,
             Key=key,
             CopySource={"Bucket": bucket, "Key": key},
-            Metadata=metadata,
+            Metadata=_normalise_symlink_metadata(
+                metadata,
+                self.__class__.symlink_target_metaname,
+                self.__class__._legacy_symlink_target_metaname,
+            ),
             MetadataDirective="REPLACE",
         )
 
