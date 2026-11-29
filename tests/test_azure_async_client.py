@@ -252,13 +252,16 @@ async def test_asyncazureblobclient_touch(testdir):
     content = await client.read_bytes(path)
     assert content == b""
 
-    # Touch existing file with exist_ok=True
+    # Touch existing non-empty file with exist_ok=True preserves bytes
+    data = b"existing async azure content"
+    await client.write_bytes(path, data)
     await client.touch(path, exist_ok=True)
-    assert await client.exists(path)
+    assert await client.read_bytes(path) == data
 
-    # Touch existing file with exist_ok=False
+    # Touch existing file with exist_ok=False raises and preserves bytes
     with pytest.raises(FileExistsError):
         await client.touch(path, exist_ok=False)
+    assert await client.read_bytes(path) == data
 
 
 

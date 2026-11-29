@@ -168,9 +168,11 @@ class MockSyncClient(SyncClient):
         yield (path, [], [])
 
     def touch(self, path: str, exist_ok: bool = True) -> None:
-        """Create empty file."""
-        if not exist_ok and self.exists(path):
-            raise FileExistsError(f"File exists: {path}")
+        """Create an empty file if it does not exist."""
+        if self.exists(path):
+            if not exist_ok:
+                raise FileExistsError(f"File exists: {path}")
+            return
         self.write_bytes(path, b"")
 
     def rename(self, src: str, dst: str) -> None:
@@ -730,8 +732,15 @@ def test_cloudpath_touch():
     assert p.exists()
     assert p.read_bytes() == b""
 
-    # Touch again with exist_ok=True should not fail
+    # Touch existing non-empty file with exist_ok=True preserves bytes
+    p.write_bytes(b"existing data")
     p.touch(exist_ok=True)
+    assert p.read_bytes() == b"existing data"
+
+    # Touch existing file with exist_ok=False raises and preserves bytes
+    with pytest.raises(FileExistsError):
+        p.touch(exist_ok=False)
+    assert p.read_bytes() == b"existing data"
 
 
 def test_cloudpath_symlink():
@@ -934,8 +943,15 @@ async def test_cloudpath_async_touch():
     data = await p.a_read_bytes()
     assert data == b""
 
-    # Touch again with exist_ok=True should not fail
+    # Touch existing non-empty file with exist_ok=True preserves bytes
+    await p.a_write_bytes(b"existing async data")
     await p.a_touch(exist_ok=True)
+    assert await p.a_read_bytes() == b"existing async data"
+
+    # Touch existing file with exist_ok=False raises and preserves bytes
+    with pytest.raises(FileExistsError):
+        await p.a_touch(exist_ok=False)
+    assert await p.a_read_bytes() == b"existing async data"
 
 
 async def test_cloudpath_async_walk():

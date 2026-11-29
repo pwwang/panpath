@@ -1,6 +1,7 @@
 """Regression tests for audit fixes."""
 
 import asyncio
+from collections import Counter
 import gc
 import io
 import os
@@ -167,14 +168,77 @@ async def test_a_walk_does_not_follow_dir_symlink_cycle(tmp_path):
     sync_rows = list(root.walk())
     assert len(async_rows) == len(sync_rows) == 3
     assert [d for d, _, _ in async_rows] == [d for d, _, _ in sync_rows]
+    assert all(isinstance(d, LocalPath) for d, _, _ in sync_rows)
 
-    if sys.version_info >= (3, 12):
-        norm = lambda rows: [(d, sorted(ds), sorted(fs)) for d, ds, fs in rows]  # noqa: E731
-        assert norm(async_rows) == norm(sync_rows)
+    norm = lambda rows: [(d, sorted(ds), sorted(fs)) for d, ds, fs in rows]  # noqa: E731
+    assert norm(async_rows) == norm(sync_rows)
     # Path.walk (3.12+) classifies directory symlinks as filenames, never dirnames.
     _, b_dirs, b_files = async_rows[-1]
     assert "loop" not in b_dirs
     assert "loop" in b_files
+
+
+def test_walk_follow_symlinks(tmp_path):
+    """walk() treats dir symlinks as files by default and descends when follow_symlinks=True."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ext.txt").write_text("ext")
+
+    root = LocalPath(tmp_path / "root")
+    root.mkdir()
+    (root / "local.txt").write_text("local")
+    (root / "linkdir").symlink_to(outside, target_is_directory=True)
+
+    no_follow = list(root.walk(follow_symlinks=False))
+    assert len(no_follow) == 1
+    dirpath, dirnames, filenames = no_follow[0]
+    assert isinstance(dirpath, LocalPath)
+    assert dirpath == root
+    assert dirnames == []
+    assert sorted(filenames) == ["linkdir", "local.txt"]
+
+    follow = list(root.walk(follow_symlinks=True))
+    assert all(isinstance(d, LocalPath) for d, _, _ in follow)
+    assert [(d, sorted(ds), sorted(fs)) for d, ds, fs in follow] == [
+        (root, ["linkdir"], ["local.txt"]),
+        (root / "linkdir", [], ["ext.txt"]),
+    ]
+
+
+def test_walk_top_down_false_and_pruning(tmp_path):
+    """walk() supports bottom-up traversal (top_down=False) and in-place dirnames pruning."""
+    root = LocalPath(tmp_path / "root")
+    (root / "keep" / "leaf").mkdir(parents=True)
+    (root / "keep" / "leaf" / "a.txt").write_text("a")
+    (root / "skip" / "nested").mkdir(parents=True)
+    (root / "skip" / "nested" / "b.txt").write_text("b")
+
+    bottom_up = [d for d, _, _ in root.walk(top_down=False)]
+    assert all(isinstance(d, LocalPath) for d in bottom_up)
+    assert bottom_up.index(root / "keep" / "leaf") < bottom_up.index(root / "keep")
+    assert bottom_up.index(root / "keep") < bottom_up.index(root)
+    assert bottom_up.index(root / "skip" / "nested") < bottom_up.index(root / "skip")
+    assert bottom_up.index(root / "skip") < bottom_up.index(root)
+    assert bottom_up[-1] == root
+
+    visited = []
+    for dirpath, dirnames, _ in root.walk(top_down=True):
+        visited.append(dirpath)
+        if "skip" in dirnames:
+            dirnames.remove("skip")
+    assert all(isinstance(d, LocalPath) for d in visited)
+    assert visited == [root, root / "keep", root / "keep" / "leaf"]
+
+
+def test_walk_on_error(tmp_path):
+    """walk() invokes on_error when scanning fails and skips the error when on_error is None."""
+    missing = LocalPath(tmp_path / "does_not_exist")
+    assert list(missing.walk()) == []
+
+    errors = []
+    assert list(missing.walk(on_error=errors.append)) == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], FileNotFoundError)
 
 
 async def test_a_glob_keeps_directory_prefix(tmp_path):
@@ -316,6 +380,7 @@ GLOB_DIFFERENTIAL_PATTERNS = [
     "??.txt",
     "*",
     "**",
+    "**/**",
     "sub/**",
     "sub/",
     "*/",
@@ -331,23 +396,30 @@ GLOB_DIFFERENTIAL_PATTERNS = [
 
 @pytest.mark.parametrize("pattern", GLOB_DIFFERENTIAL_PATTERNS)
 async def test_a_glob_matches_pathlib(tmp_path, pattern):
-    """a_glob must yield exactly the set pathlib.Path.glob yields."""
+    """a_glob must yield the same entries and multiplicities as pathlib.Path.glob."""
     root = LocalPath(tmp_path / "root")
     _make_differential_tree(root)
 
-    expected = set(root.glob(pattern))
-    actual = {p async for p in root.a_glob(pattern)}
+    expected = list(root.glob(pattern))
+    actual = [p async for p in root.a_glob(pattern)]
 
-    assert actual == expected
+    assert len(expected) == len(set(expected))
+    assert len(actual) == len(set(actual))
+    assert Counter(actual) == Counter(expected)
 
 
-@pytest.mark.parametrize("pattern", ["*.txt", "**", "dirlink/*.txt"])
+@pytest.mark.parametrize("pattern", ["*.txt", "**", "**/**", "sub/**", "dirlink/*.txt"])
 async def test_a_rglob_matches_pathlib(tmp_path, pattern):
-    """a_rglob must yield exactly the set pathlib.Path.rglob yields."""
+    """a_rglob must yield the same entries and multiplicities as pathlib.Path.rglob."""
     root = LocalPath(tmp_path / "root")
     _make_differential_tree(root)
 
-    assert {p async for p in root.a_rglob(pattern)} == set(root.rglob(pattern))
+    expected = list(root.rglob(pattern))
+    actual = [p async for p in root.a_rglob(pattern)]
+
+    assert len(expected) == len(set(expected))
+    assert len(actual) == len(set(actual))
+    assert Counter(actual) == Counter(expected)
 
 
 async def test_a_glob_does_not_follow_symlinked_directories(tmp_path):
