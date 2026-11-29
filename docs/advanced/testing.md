@@ -44,9 +44,16 @@ def test_s3_operation():
     )
 ```
 
-For a more realistic setup, run the provider's local emulator (moto for S3,
-`gcp-storage-emulator` for GCS, Azurite for Azure) and point the client's
-`endpoint_url` at it — see `tests/conftest.py` for a working example.
+For a more realistic setup, run a local emulator and configure each provider using
+the mechanism its SDK supports — see `tests/conftest.py` for a working example.
+`endpoint_url` is S3-only (`S3Client` only; `AsyncS3Client` forwards kwargs to
+`aioboto3.Session`, not `.client()`):
+
+| Provider | Emulator | Configuration |
+|---|---|---|
+| S3 | `moto` (`moto[server]`) | `AWS_ENDPOINT_URL` env var (sync & async), or `S3Client(endpoint_url=...)` (sync only) |
+| GCS | `gcp-storage-emulator` | `STORAGE_EMULATOR_HOST` env var (sync & async; `GSClient` has no endpoint kwarg), or `AsyncGSClient(api_root=...)` (async, passed to `Storage(api_root=...)`) |
+| Azure | Azurite | `AZURE_STORAGE_CONNECTION_STRING` env var (sync & async), or `connection_string=...` on `AzureBlobClient` / `AsyncAzureBlobClient` |
 
 ## See Also
 
