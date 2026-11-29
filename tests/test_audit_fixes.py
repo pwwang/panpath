@@ -119,7 +119,9 @@ def test_sync_read_consumes_readline_buffer():
 
 
 def test_all_names_are_bound():
-    """Every name exported via __all__ must exist on the module."""
+    """__all__ must expose the exact expected public surface and bind every name."""
+    expected = {"PanPath", "CloudPath", "LocalPath", "S3Path", "GSPath", "AzurePath"}
+    assert set(panpath.__all__) == expected
     for name in panpath.__all__:
         assert hasattr(panpath, name), name
 
@@ -189,9 +191,12 @@ async def test_a_glob_keeps_directory_prefix(tmp_path):
 
 
 def test_rmtree_accepts_ignore_errors(tmp_path):
-    """LocalPath.rmtree must accept the same kwargs as CloudPath.rmtree."""
+    """LocalPath.rmtree must ignore missing paths only when ignore_errors=True."""
     missing = LocalPath(tmp_path / "missing")
     missing.rmtree(ignore_errors=True)
+    assert not missing.exists()
+    with pytest.raises(FileNotFoundError):
+        missing.rmtree()
 
 
 async def test_a_rmtree_does_not_follow_dir_symlinks(tmp_path):
