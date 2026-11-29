@@ -2256,9 +2256,36 @@
 </span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>        <span class="s2">&quot;s3://bucket/file.txt&quot;</span><span class="p">,</span> <span class="n">encoding</span><span class="o">=</span><span class="s2">&quot;utf-8&quot;</span>
 </span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    <span class="p">)</span>
 </span></code></pre></div>
-<p>For a more realistic setup, run the provider's local emulator (moto for S3,
-<code>gcp-storage-emulator</code> for GCS, Azurite for Azure) and point the client's
-<code>endpoint_url</code> at it — see <code>tests/conftest.py</code> for a working example.</p>
+<p>For a more realistic setup, run a local emulator and configure each provider using
+the mechanism its SDK supports — see <code>tests/conftest.py</code> for a working example.
+<code>endpoint_url</code> is S3-only (<code>S3Client</code> only; <code>AsyncS3Client</code> forwards kwargs to
+<code>aioboto3.Session</code>, not <code>.client()</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Provider</th>
+<th>Emulator</th>
+<th>Configuration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S3</td>
+<td><code>moto</code> (<code>moto[server]</code>)</td>
+<td><code>AWS_ENDPOINT_URL</code> env var (sync &amp; async), or <code>S3Client(endpoint_url=...)</code> (sync only)</td>
+</tr>
+<tr>
+<td>GCS</td>
+<td><code>gcp-storage-emulator</code></td>
+<td><code>STORAGE_EMULATOR_HOST</code> env var (sync &amp; async; <code>GSClient</code> has no endpoint kwarg), or <code>AsyncGSClient(api_root=...)</code> (async, passed to <code>Storage(api_root=...)</code>)</td>
+</tr>
+<tr>
+<td>Azure</td>
+<td>Azurite</td>
+<td><code>AZURE_STORAGE_CONNECTION_STRING</code> env var (sync &amp; async), or <code>connection_string=...</code> on <code>AzureBlobClient</code> / <code>AsyncAzureBlobClient</code></td>
+</tr>
+</tbody>
+</table>
 <h2 id="see-also">See Also<a class="headerlink" href="#see-also" title="Permanent link">&para;</a></h2>
 <ul>
 <li><a href="../about/contributing.md">Contributing</a> - Development setup</li>
@@ -2286,7 +2313,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="November 29, 2026 04:08:43 UTC"><span class="timeago" datetime="2026-11-29T04:08:43+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="November 29, 2026 04:08:43 UTC">2026-11-29</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-timeago" title="November 29, 2026 07:00:45 UTC"><span class="timeago" datetime="2026-11-29T07:00:45+00:00" locale="en"></span></span><span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-iso_date" title="November 29, 2026 07:00:45 UTC">2026-11-29</span>
   </span>
 
     
