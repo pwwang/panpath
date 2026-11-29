@@ -12,6 +12,7 @@ from panpath.exceptions import MissingDependencyError, NoStatError
 
 if TYPE_CHECKING:
     from gcloud.aio.storage import Storage
+    from gcloud.aio.storage.storage import ResponseError  # type: ignore[attr-defined]
 
 try:
     # Monkey-patch SCOPES before importing Storage
@@ -24,10 +25,24 @@ try:
     ]
 
     from gcloud.aio.storage import Storage
+    from gcloud.aio.storage.storage import ResponseError  # type: ignore[attr-defined]
 
     HAS_GCLOUD_AIO = True
 except ImportError:
     HAS_GCLOUD_AIO = False
+    ResponseError = Exception  # type: ignore[misc, assignment]
+
+
+def _map_response_error(exception: ResponseError, path: str) -> Optional[OSError]:
+    """Map GCS HTTP error statuses to standard OS exceptions."""
+    status = getattr(exception, "status", None)
+    if status is None:
+        return None
+    if status == 404:
+        return FileNotFoundError(f"GCS blob not found: {path}")
+    if status in (401, 403):
+        return PermissionError(f"GCS access denied: {path}")
+    return None
 
 
 class AsyncGSClient(AsyncClient):
@@ -97,8 +112,11 @@ class AsyncGSClient(AsyncClient):
         try:
             data = await storage.download(bucket_name, blob_name)
             return data
-        except Exception as e:
-            raise FileNotFoundError(f"GCS blob not found: {path}") from e
+        except ResponseError as e:
+            mapped = _map_response_error(e, path)
+            if mapped is not None:
+                raise mapped from e
+            raise
 
     async def write_bytes(  # type: ignore[override]
         self,
@@ -120,8 +138,11 @@ class AsyncGSClient(AsyncClient):
 
         try:
             await storage.delete(bucket_name, blob_name)
-        except Exception as e:
-            raise FileNotFoundError(f"GCS blob not found: {path}") from e
+        except ResponseError as e:
+            mapped = _map_response_error(e, path)
+            if mapped is not None:
+                raise mapped from e
+            raise
 
     async def list_dir(self, path: str) -> list[str]:
         """List GCS blobs with prefix."""
