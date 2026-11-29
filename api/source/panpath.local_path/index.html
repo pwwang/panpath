@@ -2445,17 +2445,9 @@
                 <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">,</span>
             <span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">target</span> <span class="o">=</span> <span class="n">PanPath</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
-            <span class="k">await</span> <span class="n">target</span><span class="o">.</span><span class="n">a_mkdir</span><span class="p">(</span><span class="n">parents</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">exist_ok</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-
-            <span class="k">async</span> <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">a_iterdir</span><span class="p">():</span>
-                <span class="n">src_path</span> <span class="o">=</span> <span class="n">entry</span>
-                <span class="n">dest_path</span> <span class="o">=</span> <span class="n">target</span> <span class="o">/</span> <span class="n">entry</span><span class="o">.</span><span class="n">name</span>
-
-                <span class="k">if</span> <span class="k">await</span> <span class="n">src_path</span><span class="o">.</span><span class="n">a_is_dir</span><span class="p">():</span>
-                    <span class="k">await</span> <span class="n">src_path</span><span class="o">.</span><span class="n">a_copytree</span><span class="p">(</span><span class="n">dest_path</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="k">await</span> <span class="n">src_path</span><span class="o">.</span><span class="n">a_copy</span><span class="p">(</span><span class="n">dest_path</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
+            <span class="c1"># The sync copytree already preserves symlinks and copystat without</span>
+            <span class="c1"># following; one thread hop beats a thread hop per entry.</span>
+            <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">to_thread</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">copytree</span><span class="p">,</span> <span class="n">target</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
 
         <span class="k">return</span> <span class="n">PanPath</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
 
@@ -2767,13 +2759,7 @@
 <span class="sd">            ignore_errors: If True, errors during removal are ignored.</span>
 <span class="sd">            onerror: Callable that accepts (function, path, excinfo).</span>
 <span class="sd">        &quot;&quot;&quot;</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="n">HAS_AIOFILES</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="n">MissingDependencyError</span><span class="p">(</span>
-                <span class="n">backend</span><span class="o">=</span><span class="s2">&quot;async local paths&quot;</span><span class="p">,</span>
-                <span class="n">package</span><span class="o">=</span><span class="s2">&quot;aiofiles&quot;</span><span class="p">,</span>
-                <span class="n">extra</span><span class="o">=</span><span class="s2">&quot;all-async&quot;</span><span class="p">,</span>
-            <span class="p">)</span>
-
+        <span class="c1"># No aiofiles gate: shutil.rmtree runs in a thread, aiofiles is unused.</span>
         <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">to_thread</span><span class="p">(</span>
             <span class="n">shutil</span><span class="o">.</span><span class="n">rmtree</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">ignore_errors</span><span class="o">=</span><span class="n">ignore_errors</span><span class="p">,</span> <span class="n">onerror</span><span class="o">=</span><span class="n">onerror</span>
         <span class="p">)</span>
