@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.4.13]
+
+- fix: preserve existing cloud object content and metadata on `touch(exist_ok=True)` across all sync/async cloud clients
+- fix: avoid yielding subdirectories twice in `LocalPath.a_glob("**")` and `a_rglob("**")` on Python 3.13+
+- fix: match `pathlib.Path.walk()` semantics and parameters in `LocalPath.walk()` backport on Python < 3.12
+- fix: drop `aiofiles` gate from `LocalPath.a_rmtree()` and delegate local `a_copytree()` to `copytree()`
+- fix: preserve directory symlinks in `LocalPath.copytree()` when `follow_symlinks=False`
+- fix: raise `PermissionError` when S3 `read_bytes()` is access-denied
+- fix: map GCS async HTTP errors (`404` -> `FileNotFoundError`, `401`/`403` -> `PermissionError`) instead of raising `FileNotFoundError` for all errors
+- fix: raise `FileNotFoundError` instead of `google.cloud.exceptions.NotFound` from `GSSyncFileHandle`
+- fix: use hyphenated `symlink-target` S3 user metadata key with backward-compatible read fallback and dual-key writes
+- fix: fix `CloudPath.rename()` for directories, markerless cloud directories, string targets, missing sources, and denied existence probes
+- fix: fix `LocalPath.a_walk()` top-down ordering and avoid recursing into symlinked directories
+- fix: fix `LocalPath.a_resolve()`, `a_copy()`, `rmtree()`, and `a_rmtree()` semantics and symlink handling
+- fix: fix `LocalPath.__init__` on Python 3.12+ and preserve legacy `_expception_as_filenotfound` file handle hook spelling
+- fix: deduplicate and cache async SDK clients per event loop in `AsyncClient`, preventing closed-loop retention and `close()` races
+- perf: stream `LocalPath.a_glob()` and `a_rglob()` lazily via `os.scandir` with constant memory and remove unnecessary `aiofiles` gates from `a_resolve`/`a_copy`/`a_glob`/`a_rglob`
+- build: require `azure-storage-blob[aio]` for `async-azure`, `all-async`, and `all` extras and add Python 3.13/3.14 classifiers
+- build: drop unused `typing-extensions` runtime dependency and run strict `mypy` in CI
+- ci: add Python 3.14 to build matrix, gate PyPI deploy on build matrix, verify tag version against package/wheel version, and pass PyPI credentials via environment variables
+- test: run cloud storage tests against local emulators (moto, gcp-storage-emulator, Azurite) by default with `PANPATH_LIVE=1` opt-in
+- docs: update client configuration, exception handling, and local emulator endpoint documentation
+
+## [0.4.12]
+
+- fix: ensure `CloudPath.relative_to()` returns a local path
+- fix: raise `NotFound` when blob does not exist in `GSSyncFileHandle`
+- refactor: remove unsupported `mode` parameter from `touch()` methods in cloud clients
+- build: switch build backend to `hatchling` with dynamic version from `panpath/__init__.py`
+- chore: update locked dependencies
+- docs: add project logo
+
 ## [0.4.11]
 
 - chore: migrate from poetry to uv
