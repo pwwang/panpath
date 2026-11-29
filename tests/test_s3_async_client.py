@@ -111,6 +111,53 @@ async def test_asyncs3client_read_text():
     assert content == "123"
 
 
+@pytest.mark.parametrize("code", ["AccessDenied", "Forbidden", "403"])
+async def test_asyncs3client_read_bytes_raises_permission_error(testdir, monkeypatch, code):
+    """Denied GetObject calls surface as PermissionError, chained to the ClientError."""
+    client = AsyncS3Client()
+    path = f"{testdir}/denied.txt"
+    await client.write_bytes(path, b"secret")
+    underlying = await client._get_client()
+
+    async def deny_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": code, "Message": "denied"}}, "GetObject")
+
+    monkeypatch.setattr(underlying, "get_object", deny_get_object)
+    with pytest.raises(PermissionError, match="S3 access denied") as excinfo:
+        await client.read_bytes(path)
+    assert isinstance(excinfo.value.__cause__, ClientError)
+
+
+@pytest.mark.parametrize("code", ["NoSuchKey", "NoSuchBucket"])
+async def test_asyncs3client_read_bytes_keeps_not_found_mapping(testdir, monkeypatch, code):
+    """Not-found codes still map to FileNotFoundError."""
+    client = AsyncS3Client()
+    path = f"{testdir}/missing.txt"
+    underlying = await client._get_client()
+
+    async def missing_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": code, "Message": "missing"}}, "GetObject")
+
+    monkeypatch.setattr(underlying, "get_object", missing_get_object)
+    with pytest.raises(FileNotFoundError):
+        await client.read_bytes(path)
+
+
+async def test_asyncs3client_read_bytes_passes_through_unrelated_error(testdir, monkeypatch):
+    """Codes outside the mapping propagate as the original ClientError."""
+    client = AsyncS3Client()
+    path = f"{testdir}/throttled.txt"
+    underlying = await client._get_client()
+
+    async def throttled_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": "SlowDown", "Message": "slow down"}}, "GetObject")
+
+    monkeypatch.setattr(underlying, "get_object", throttled_get_object)
+    with pytest.raises(ClientError) as excinfo:
+        await client.read_bytes(path)
+    assert excinfo.value.response["Error"]["Code"] == "SlowDown"
+
+
 async def test_asyncs3client_mkdir(testdir):
     """Test creating a 'directory' in S3 using AsyncS3Client."""
     client = AsyncS3Client()
