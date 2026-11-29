@@ -523,15 +523,18 @@ class AsyncGSClient(AsyncClient):
         path: str,
         exist_ok: bool = True,
     ) -> None:
-        """Create empty file.
+        """Create an empty file if it does not exist.
+
+        Leaves existing files untouched when exist_ok is True.
 
         Args:
             path: GCS path
-            exist_ok: If False, raise error if file exists
+            exist_ok: If False, raise FileExistsError if file exists
         """
-
-        if not exist_ok and await self.exists(path):
-            raise FileExistsError(f"File already exists: {path}")
+        if await self.exists(path):
+            if not exist_ok:
+                raise FileExistsError(f"File already exists: {path}")
+            return
 
         bucket_name, blob_name = self.__class__._parse_path(path)
         storage = await self._get_client()

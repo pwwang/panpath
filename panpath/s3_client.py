@@ -496,14 +496,18 @@ class S3Client(SyncClient):
             yield d, sorted(subdirs), sorted(filter(None, files))
 
     def touch(self, path: str, exist_ok: bool = True) -> None:
-        """Create empty file.
+        """Create an empty file if it does not exist.
+
+        Leaves existing files untouched when exist_ok is True.
 
         Args:
             path: S3 path
-            exist_ok: If False, raise error if file exists
+            exist_ok: If False, raise FileExistsError if file exists
         """
-        if not exist_ok and self.exists(path):
-            raise FileExistsError(f"File already exists: {path}")
+        if self.exists(path):
+            if not exist_ok:
+                raise FileExistsError(f"File already exists: {path}")
+            return
 
         bucket, key = self.__class__._parse_path(path)
         self._client.put_object(Bucket=bucket, Key=key, Body=b"")

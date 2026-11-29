@@ -246,13 +246,18 @@ def test_gsclient_touch(testdir):
     # Create empty file
     client.touch(path)
     assert client.exists(path)
+    assert client.read_bytes(path) == b""
 
-    # Touch existing file
+    # Touch existing non-empty file preserves bytes
+    data = b"existing gcs content"
+    client.write_bytes(path, data)
     client.touch(path, exist_ok=True)
+    assert client.read_bytes(path) == data
 
-    # Touch with exist_ok=False
+    # Touch with exist_ok=False raises and preserves bytes
     with pytest.raises(FileExistsError):
         client.touch(path, exist_ok=False)
+    assert client.read_bytes(path) == data
 
 
 def test_gsclient_delete(testdir):

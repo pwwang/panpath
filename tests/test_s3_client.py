@@ -454,13 +454,16 @@ def test_s3client_touch(testdir):
     content = client.read_bytes(path)
     assert content == b""
 
-    # Touch existing file with exist_ok=True
+    # Touch existing non-empty file with exist_ok=True preserves bytes
+    data = b"existing s3 content"
+    client.write_bytes(path, data)
     client.touch(path, exist_ok=True)
-    assert client.exists(path)
+    assert client.read_bytes(path) == data
 
-    # Touch existing file with exist_ok=False
+    # Touch existing file with exist_ok=False raises and preserves bytes
     with pytest.raises(FileExistsError):
         client.touch(path, exist_ok=False)
+    assert client.read_bytes(path) == data
 
 
 def test_s3client_rename(testdir):
