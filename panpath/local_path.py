@@ -387,17 +387,9 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 follow_symlinks=follow_symlinks,
             )
         else:
-            target = PanPath(target)
-            await target.a_mkdir(parents=True, exist_ok=True)
-
-            async for entry in self.a_iterdir():
-                src_path = entry
-                dest_path = target / entry.name
-
-                if await src_path.a_is_dir():
-                    await src_path.a_copytree(dest_path, follow_symlinks=follow_symlinks)
-                else:
-                    await src_path.a_copy(dest_path, follow_symlinks=follow_symlinks)
+            # The sync copytree already preserves symlinks and copystat without
+            # following; one thread hop beats a thread hop per entry.
+            await asyncio.to_thread(self.copytree, target, follow_symlinks=follow_symlinks)
 
         return PanPath(target)
 
@@ -709,13 +701,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
             ignore_errors: If True, errors during removal are ignored.
             onerror: Callable that accepts (function, path, excinfo).
         """
-        if not HAS_AIOFILES:
-            raise MissingDependencyError(
-                backend="async local paths",
-                package="aiofiles",
-                extra="all-async",
-            )
-
+        # No aiofiles gate: shutil.rmtree runs in a thread, aiofiles is unused.
         await asyncio.to_thread(
             shutil.rmtree, str(self), ignore_errors=ignore_errors, onerror=onerror
         )

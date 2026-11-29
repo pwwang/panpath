@@ -458,6 +458,45 @@ async def test_a_glob_and_a_rglob_work_without_aiofiles(tmp_path, monkeypatch):
     assert {p async for p in root.a_rglob("*.txt")} == expected
 
 
+async def test_a_rmtree_and_a_copytree_work_without_aiofiles(tmp_path, monkeypatch):
+    """a_rmtree and local a_copytree run via shutil threads, so they must not gate."""
+    monkeypatch.setattr(local_path_module, "HAS_AIOFILES", False)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+
+    src = LocalPath(tmp_path / "src")
+    (src / "sub").mkdir(parents=True)
+    (src / "sub" / "f.txt").write_text("data")
+    _symlink_or_skip(outside, src / "link")
+
+    missing = LocalPath(tmp_path / "missing")
+    seen = []
+    await missing.a_rmtree(onerror=lambda func, path, exc: seen.append((func, path, exc)))
+    assert [exc[0] for _, _, exc in seen] == [FileNotFoundError]
+    await missing.a_rmtree(ignore_errors=True)
+
+    dst = tmp_path / "dst"
+    result = await src.a_copytree(str(dst), follow_symlinks=False)
+    assert str(result) == str(dst)
+    assert (dst / "sub" / "f.txt").read_text() == "data"
+    assert os.path.islink(dst / "link")
+    assert os.readlink(dst / "link") == os.readlink(src / "link")
+    assert _files_without_following(dst) == [str(dst / "sub" / "f.txt")]
+
+    await src.a_rmtree()
+    assert not src.exists()
+    assert (outside / "keep.txt").exists()
+
+    probe = LocalPath(tmp_path / "probe.txt")
+    probe.write_text("probe")
+    for method in (probe.a_stat, probe.a_read_text, probe.a_read_bytes, probe.a_exists):
+        with pytest.raises(MissingDependencyError) as excinfo:
+            await method()
+        assert excinfo.value.package == "aiofiles"
+
+
 async def test_a_copy_honours_follow_symlinks(tmp_path):
     """a_copy(follow_symlinks=False) must copy the link itself."""
     src = tmp_path / "src.txt"
@@ -1276,6 +1315,88 @@ def test_copytree_not_following_preserves_file_symlinks(tmp_path):
 
     dst = tmp_path / "dst"
     PanPath(src).copytree(dst, follow_symlinks=False)
+
+    assert os.path.islink(dst / "linkfile")
+    assert os.readlink(dst / "linkfile") == "target.txt"
+    assert (dst / "linkfile").read_text() == "content"
+
+
+async def test_a_copytree_not_following_preserves_directory_symlinks(tmp_path):
+    """a_copytree(follow_symlinks=False) must copy the link, not the linked directory."""
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "secret.txt").write_text("external")
+
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    _symlink_or_skip(src / "real", src / "linkdir")
+    _symlink_or_skip(external, src / "extdir")
+    _symlink_or_skip(".", src / "loop")
+
+    dst = tmp_path / "dst"
+    result = await PanPath(src).a_copytree(str(dst), follow_symlinks=False)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert os.path.islink(dst / "linkdir")
+    assert os.readlink(dst / "linkdir") == os.readlink(src / "linkdir")
+    assert os.path.islink(dst / "extdir")
+    assert os.readlink(dst / "extdir") == os.readlink(src / "extdir")
+    # A self-referential link is copied, not entered, so this cannot recurse.
+    assert os.path.islink(dst / "loop")
+    assert os.readlink(dst / "loop") == "."
+    # Linked directories' contents were not duplicated into dst.
+    assert _files_without_following(dst) == [str(dst / "real" / "real.txt")]
+
+
+async def test_a_copytree_not_following_keeps_relative_directory_symlinks_relative(
+    tmp_path,
+):
+    """A relative directory link keeps its exact target after the async copy."""
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    (src / "sub").mkdir()
+    _symlink_or_skip("real", src / "rellink")
+    _symlink_or_skip("../real", src / "sub" / "nested_link")
+
+    dst = tmp_path / "dst"
+    await PanPath(src).a_copytree(dst, follow_symlinks=False)
+
+    assert os.path.islink(dst / "rellink")
+    assert not os.path.isabs(os.readlink(dst / "rellink"))
+    assert os.readlink(dst / "rellink") == "real"
+    assert os.path.islink(dst / "sub" / "nested_link")
+    assert os.readlink(dst / "sub" / "nested_link") == "../real"
+
+
+async def test_a_copytree_following_symlinks_copies_directory_contents(tmp_path):
+    """The default follow_symlinks=True still materialises linked directories."""
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    _symlink_or_skip(src / "real", src / "linkdir")
+
+    dst = tmp_path / "dst"
+    result = await PanPath(src).a_copytree(dst)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert not os.path.islink(dst / "linkdir")
+    assert os.path.isdir(dst / "linkdir")
+    assert (dst / "linkdir" / "real.txt").read_text() == "content"
+
+
+async def test_a_copytree_not_following_preserves_file_symlinks(tmp_path):
+    """A file symlink is copied as a link, target unchanged."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "target.txt").write_text("content")
+    _symlink_or_skip("target.txt", src / "linkfile")
+
+    dst = tmp_path / "dst"
+    await PanPath(src).a_copytree(dst, follow_symlinks=False)
 
     assert os.path.islink(dst / "linkfile")
     assert os.readlink(dst / "linkfile") == "target.txt"
