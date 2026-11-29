@@ -21,6 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Filesystems",
 ]
@@ -42,12 +44,12 @@ azure = ["azure-storage-blob>=12.0.0"]
 # Async cloud storage backends
 async-s3 = ["aioboto3>=11.0.0", "aiofiles>=23.0.0"]
 async-gs = ["gcloud-aio-storage>=9.5", "aiofiles>=23.0.0"]
-async-azure = ["azure-storage-blob>=12.0.0", "aiofiles>=23.0.0"]
+async-azure = ["azure-storage-blob[aio]>=12.0.0", "aiofiles>=23.0.0"]
 
 # Aggregated extras
 all-sync = ["boto3>=1.20.0", "google-cloud-storage>=2.0.0", "azure-storage-blob>=12.0.0"]
-all-async = ["aioboto3>=11.0.0", "gcloud-aio-storage>=9.5", "azure-storage-blob>=12.0.0", "aiofiles>=23.0.0"]
-all = ["boto3>=1.20.0", "google-cloud-storage>=2.0.0", "azure-storage-blob>=12.0.0", "aioboto3>=11.0.0", "gcloud-aio-storage>=9.5", "aiofiles>=23.0.0"]
+all-async = ["aioboto3>=11.0.0", "gcloud-aio-storage>=9.5", "azure-storage-blob[aio]>=12.0.0", "aiofiles>=23.0.0"]
+all = ["boto3>=1.20.0", "google-cloud-storage>=2.0.0", "azure-storage-blob[aio]>=12.0.0", "aioboto3>=11.0.0", "gcloud-aio-storage>=9.5", "aiofiles>=23.0.0"]
 
 [dependency-groups]
 dev = [
