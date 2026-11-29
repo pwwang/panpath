@@ -6,7 +6,7 @@ jobs:
 
   build:
     runs-on: ubuntu-24.04
-    if: "! contains(github.event.head_commit.message, 'wip') && ! startsWith(github.ref, 'refs/tags')"
+    if: "startsWith(github.ref, 'refs/tags/') || ! contains(github.event.head_commit.message, 'wip')"
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
@@ -38,9 +38,9 @@ jobs:
         if: ${{ always() }}
 
   deploy:
-    # needs: build
+    needs: build
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     strategy:
       matrix:
         python-version: ["3.12"]
@@ -50,8 +50,24 @@ jobs:
         uses: astral-sh/setup-uv@v8.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Publish to PyPI
+      - name: Build and verify tag version
         run: |
           uv build
-          uv publish -u ${{ secrets.PYPI_USER }} -p ${{ secrets.PYPI_PASSWORD }}
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(uv run --no-project python -c 'import panpath; print(panpath.__version__)')"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "Tag version ($tag_version) does not match panpath/__init__.py ($pkg_version)" >&2
+            exit 1
+          fi
+          wheel="dist/panpath-${tag_version}-py3-none-any.whl"
+          if [ ! -f "$wheel" ]; then
+            echo "Expected wheel not found: $wheel" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+      - name: Publish to PyPI
+        env:
+          UV_PUBLISH_USERNAME: ${{ secrets.PYPI_USER }}
+          UV_PUBLISH_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: uv publish
         if: success()
