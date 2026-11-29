@@ -86,6 +86,81 @@ def test_s3client_read_text():
     assert content == "123"
 
 
+@pytest.mark.parametrize("code", ["AccessDenied", "Forbidden", "403"])
+def test_s3client_read_bytes_raises_permission_error(testdir, monkeypatch, code):
+    """Denied GetObject calls surface as PermissionError, chained to the ClientError."""
+    client = S3Client()
+    path = f"{testdir}/denied.txt"
+    client.write_bytes(path, b"secret")
+
+    def deny_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": code, "Message": "denied"}}, "GetObject")
+
+    monkeypatch.setattr(client._client, "get_object", deny_get_object)
+    with pytest.raises(PermissionError, match="S3 access denied") as excinfo:
+        client.read_bytes(path)
+    assert isinstance(excinfo.value.__cause__, ClientError)
+
+
+def test_s3client_read_text_raises_permission_error(testdir, monkeypatch):
+    """PanPath.read_text reaches read_bytes, so users see PermissionError, not ClientError."""
+    client = S3Client()
+    path = f"{testdir}/denied.txt"
+    client.write_bytes(path, b"secret")
+
+    def deny_get_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject"
+        )
+
+    monkeypatch.setattr(client._client, "get_object", deny_get_object)
+    with pytest.raises(PermissionError):
+        PanPath(path, client=client).read_text()
+
+
+@pytest.mark.parametrize("code", ["NoSuchKey", "NoSuchBucket"])
+def test_s3client_read_bytes_keeps_not_found_mapping(testdir, monkeypatch, code):
+    """Not-found codes still map to FileNotFoundError."""
+    client = S3Client()
+    path = f"{testdir}/missing.txt"
+
+    def missing_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": code, "Message": "missing"}}, "GetObject")
+
+    monkeypatch.setattr(client._client, "get_object", missing_get_object)
+    with pytest.raises(FileNotFoundError):
+        client.read_bytes(path)
+
+
+def test_s3client_read_bytes_passes_through_unrelated_error(testdir, monkeypatch):
+    """Codes outside the mapping propagate as the original ClientError."""
+    client = S3Client()
+    path = f"{testdir}/throttled.txt"
+
+    def throttled_get_object(**kwargs):
+        raise ClientError({"Error": {"Code": "SlowDown", "Message": "slow down"}}, "GetObject")
+
+    monkeypatch.setattr(client._client, "get_object", throttled_get_object)
+    with pytest.raises(ClientError) as excinfo:
+        client.read_bytes(path)
+    assert excinfo.value.response["Error"]["Code"] == "SlowDown"
+
+
+def test_s3client_exists_false_when_denied(testdir, monkeypatch):
+    """exists() answers "can I see it": AccessDenied stays a False, not a raise."""
+    client = S3Client()
+    path = f"{testdir}/denied.txt"
+    client.write_bytes(path, b"secret")
+
+    def deny_head_object(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "HeadObject"
+        )
+
+    monkeypatch.setattr(client._client, "head_object", deny_head_object)
+    assert client.exists(path) is False
+
+
 def test_s3client_mkdir(testdir):
     """Test creating a 'directory' in S3 using S3Client."""
     client = S3Client()

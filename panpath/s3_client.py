@@ -105,6 +105,8 @@ class S3Client(SyncClient):
             error_code = e.response.get("Error", {}).get("Code")
             if error_code in ("NoSuchKey", "NoSuchBucket", "404"):
                 raise FileNotFoundError(f"S3 object not found: {path}")
+            if error_code in ("AccessDenied", "Forbidden", "403"):
+                raise PermissionError(f"S3 access denied: {path}") from e
             raise
 
     def write_bytes(self, path: str, data: bytes) -> None:
