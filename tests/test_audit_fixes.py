@@ -1,6 +1,7 @@
 """Regression tests for audit fixes."""
 
 import asyncio
+from collections import Counter
 import gc
 import io
 import os
@@ -316,6 +317,7 @@ GLOB_DIFFERENTIAL_PATTERNS = [
     "??.txt",
     "*",
     "**",
+    "**/**",
     "sub/**",
     "sub/",
     "*/",
@@ -331,23 +333,30 @@ GLOB_DIFFERENTIAL_PATTERNS = [
 
 @pytest.mark.parametrize("pattern", GLOB_DIFFERENTIAL_PATTERNS)
 async def test_a_glob_matches_pathlib(tmp_path, pattern):
-    """a_glob must yield exactly the set pathlib.Path.glob yields."""
+    """a_glob must yield the same entries and multiplicities as pathlib.Path.glob."""
     root = LocalPath(tmp_path / "root")
     _make_differential_tree(root)
 
-    expected = set(root.glob(pattern))
-    actual = {p async for p in root.a_glob(pattern)}
+    expected = list(root.glob(pattern))
+    actual = [p async for p in root.a_glob(pattern)]
 
-    assert actual == expected
+    assert len(expected) == len(set(expected))
+    assert len(actual) == len(set(actual))
+    assert Counter(actual) == Counter(expected)
 
 
-@pytest.mark.parametrize("pattern", ["*.txt", "**", "dirlink/*.txt"])
+@pytest.mark.parametrize("pattern", ["*.txt", "**", "**/**", "sub/**", "dirlink/*.txt"])
 async def test_a_rglob_matches_pathlib(tmp_path, pattern):
-    """a_rglob must yield exactly the set pathlib.Path.rglob yields."""
+    """a_rglob must yield the same entries and multiplicities as pathlib.Path.rglob."""
     root = LocalPath(tmp_path / "root")
     _make_differential_tree(root)
 
-    assert {p async for p in root.a_rglob(pattern)} == set(root.rglob(pattern))
+    expected = list(root.rglob(pattern))
+    actual = [p async for p in root.a_rglob(pattern)]
+
+    assert len(expected) == len(set(expected))
+    assert len(actual) == len(set(actual))
+    assert Counter(actual) == Counter(expected)
 
 
 async def test_a_glob_does_not_follow_symlinked_directories(tmp_path):

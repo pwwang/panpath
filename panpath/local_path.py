@@ -112,12 +112,14 @@ def _iter_entries_recursive(directory: Path) -> Iterator[Path]:
     with scandir_it:
         for entry in scandir_it:
             child = directory / entry.name
-            yield child
             try:
-                if entry.is_dir(follow_symlinks=False):
-                    children.append(child)
+                is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
-                continue
+                is_dir = False
+            if is_dir:
+                children.append(child)
+            else:
+                yield child
     for child in children:
         yield from _iter_entries_recursive(child)
 
