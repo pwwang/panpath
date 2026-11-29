@@ -863,27 +863,63 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         shutil.rmtree(str(self), ignore_errors=ignore_errors, onerror=onerror)
 
     # backports, walk is introduced in Python 3.12
-    def walk(  # type: ignore[no-untyped-def]
+    def walk(
         self,
-        *args,
-        **kwargs,
-    ) -> Iterator[Tuple["PanPath", List[str], List[str]]]:
+        top_down: bool = True,
+        on_error: Optional[Callable[[OSError], object]] = None,
+        follow_symlinks: bool = False,
+    ) -> Iterator[Tuple["LocalPath", List[str], List[str]]]:
         """Walk the directory tree.
 
-        Returns:
-            A list of tuples (dirpath, dirnames, filenames)
+        Args:
+            top_down: If True, yield directories before their subdirectories.
+            on_error: Optional callback invoked with an OSError if scanning fails.
+            follow_symlinks: If True, traverse symbolic links to directories.
+
+        Yields:
+            Tuples of (dirpath, dirnames, filenames)
         """
         if sys.version_info >= (3, 12):
-            yield from Path.walk(self, *args, **kwargs)  # type: ignore[no-untyped-call]
+            yield from Path.walk(
+                self,
+                top_down=top_down,
+                on_error=on_error,
+                follow_symlinks=follow_symlinks,
+            )
             return
         elif sys.version_info < (3, 12):
-            if args or kwargs:
-                raise NotImplementedError(
-                    "walk() does not accept arguments in this backport."
-                )
-            for dirpath, dirnames, filenames in os.walk(str(self)):
-                yield (
-                    PanPath(dirpath),
-                    dirnames,
-                    filenames,
-                )
+            paths: List[Union["LocalPath", Tuple["LocalPath", List[str], List[str]]]] = [self]
+
+            while paths:
+                path = paths.pop()
+                if isinstance(path, tuple):
+                    yield path
+                    continue
+
+                try:
+                    scandir_it = os.scandir(str(path))
+                except OSError as error:
+                    if on_error is not None:
+                        on_error(error)
+                    continue
+
+                with scandir_it:
+                    dirnames: List[str] = []
+                    filenames: List[str] = []
+                    for entry in scandir_it:
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=follow_symlinks)
+                        except OSError:
+                            is_dir = False
+
+                        if is_dir:
+                            dirnames.append(entry.name)
+                        else:
+                            filenames.append(entry.name)
+
+                if top_down:
+                    yield path, dirnames, filenames
+                else:
+                    paths.append((path, dirnames, filenames))
+
+                paths.extend(path / d for d in reversed(dirnames))
