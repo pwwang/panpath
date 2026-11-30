@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import os
 import sys
@@ -30,7 +31,7 @@ try:
     HAS_GCLOUD_AIO = True
 except ImportError:
     HAS_GCLOUD_AIO = False
-    ResponseError = Exception  # type: ignore[misc, assignment]
+    ResponseError = Exception  # type: ignore[misc, assignment, unused-ignore]
 
 
 def _map_response_error(exception: ResponseError, path: str) -> Optional[OSError]:
@@ -144,29 +145,50 @@ class AsyncGSClient(AsyncClient):
                 raise mapped from e
             raise
 
+    async def _iter_list_pages(
+        self,
+        bucket_name: str,
+        params: Optional[dict[str, Any]] = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Iterate through paginated GCS ``list_objects`` responses."""
+        storage = await self._get_client()
+        page_params: dict[str, Any] = dict(params) if params else {}
+        while True:
+            response = await storage.list_objects(bucket_name, params=page_params)
+            yield response
+            next_token = response.get("nextPageToken")
+            if not next_token:
+                break
+            page_params["pageToken"] = next_token
+
     async def list_dir(self, path: str) -> list[str]:
         """List GCS blobs with prefix."""
-        storage = await self._get_client()
         bucket_name, prefix = self.__class__._parse_path(path)
 
         if prefix and not prefix.endswith("/"):
             prefix += "/"
 
         results = []
+        seen: set[str] = set()
         try:
-            blobs = await storage.list_objects(
+            async for blobs in self._iter_list_pages(
                 bucket_name, params={"prefix": prefix, "delimiter": "/"}
-            )
+            ):
+                # Add prefixes (directories)
+                for prefix_item in blobs.get("prefixes", []):
+                    entry = f"{self.prefix[0]}://{bucket_name}/{prefix_item.rstrip('/')}"
+                    if entry not in seen:
+                        seen.add(entry)
+                        results.append(entry)
 
-            # Add prefixes (directories)
-            for prefix_item in blobs.get("prefixes", []):
-                results.append(f"{self.prefix[0]}://{bucket_name}/{prefix_item.rstrip('/')}")
-
-            # Add items (files)
-            for item in blobs.get("items", []):
-                name = item["name"]
-                if name != prefix:
-                    results.append(f"{self.prefix[0]}://{bucket_name}/{name}")
+                # Add items (files)
+                for item in blobs.get("items", []):
+                    name = item["name"]
+                    if name != prefix:
+                        entry = f"{self.prefix[0]}://{bucket_name}/{name}"
+                        if entry not in seen:
+                            seen.add(entry)
+                            results.append(entry)
 
         except Exception:  # pragma: no cover
             pass
@@ -407,16 +429,11 @@ class AsyncGSClient(AsyncClient):
         from fnmatch import fnmatch
 
         bucket_name, prefix = self.__class__._parse_path(path)
-        storage = await self._get_client()
 
         # Handle recursive patterns
         if "**" in pattern:
             # Recursive search - list all blobs under prefix
             blob_prefix = prefix if prefix else None
-            response = await storage.list_objects(
-                bucket_name, params={"prefix": blob_prefix} if blob_prefix else {}
-            )
-            items = response.get("items", [])
 
             # Extract the pattern part after **
             pattern_parts = pattern.split("**/")
@@ -425,25 +442,24 @@ class AsyncGSClient(AsyncClient):
             else:
                 file_pattern = "*"
 
-            for item in items:
-                blob_name = item["name"]
-                if fnmatch(blob_name, f"*{file_pattern}"):
-                    yield f"{self.prefix[0]}://{bucket_name}/{blob_name}"
+            async for response in self._iter_list_pages(
+                bucket_name, params={"prefix": blob_prefix} if blob_prefix else {}
+            ):
+                for item in response.get("items", []):
+                    blob_name = item["name"]
+                    if fnmatch(blob_name, f"*{file_pattern}"):
+                        yield f"{self.prefix[0]}://{bucket_name}/{blob_name}"
         else:
             # Non-recursive - list blobs with delimiter
             blob_prefix = f"{prefix}/" if prefix and not prefix.endswith("/") else prefix
-            response = await storage.list_objects(
-                bucket_name,
-                params=(
-                    {"prefix": blob_prefix, "delimiter": "/"} if blob_prefix else {"delimiter": "/"}
-                ),
+            params = (
+                {"prefix": blob_prefix, "delimiter": "/"} if blob_prefix else {"delimiter": "/"}
             )
-            items = response.get("items", [])
-
-            for item in items:
-                blob_name = item["name"]
-                if fnmatch(blob_name, f"{blob_prefix}{pattern}"):
-                    yield f"{self.prefix[0]}://{bucket_name}/{blob_name}"
+            async for response in self._iter_list_pages(bucket_name, params=params):
+                for item in response.get("items", []):
+                    blob_name = item["name"]
+                    if fnmatch(blob_name, f"{blob_prefix}{pattern}"):
+                        yield f"{self.prefix[0]}://{bucket_name}/{blob_name}"
 
     async def walk(  # type: ignore[override]
         self,
@@ -459,17 +475,17 @@ class AsyncGSClient(AsyncClient):
         """
 
         bucket_name, blob_prefix = self.__class__._parse_path(path)
-        storage = await self._get_client()
 
         # List all blobs under prefix
         prefix = blob_prefix if blob_prefix else ""
         if prefix and not prefix.endswith("/"):
             prefix += "/"
 
-        response = await storage.list_objects(
+        items: list[dict[str, Any]] = []
+        async for response in self._iter_list_pages(
             bucket_name, params={"prefix": prefix} if prefix else {}
-        )
-        items = response.get("items", [])
+        ):
+            items.extend(response.get("items", []))
 
         # Organize into directory structure
         dirs: dict[str, tuple[set[str], set[str]]] = {}  # dirpath -> (subdirs, files)
@@ -597,7 +613,7 @@ class AsyncGSClient(AsyncClient):
             ignore_errors: If True, errors are ignored
             onerror: Callable that accepts (function, path, excinfo)
         """
-        if not await self.exists(path):
+        if not await self.exists(path) and not await self.is_dir(path):
             if ignore_errors:
                 return
             else:
@@ -619,14 +635,21 @@ class AsyncGSClient(AsyncClient):
         try:
             storage = await self._get_client()
 
-            # List all blobs with this prefix
-            blobs = await storage.list_objects(bucket_name, params={"prefix": prefix})
-            blob_names = [item["name"] for item in blobs.get("items", [])]
+            # List all blobs with this prefix across all pages
+            blob_names: list[str] = []
+            async for page in self._iter_list_pages(bucket_name, params={"prefix": prefix}):
+                blob_names.extend(item["name"] for item in page.get("items", []))
 
-            # Delete all blobs
+            # Delete all blobs with bounded concurrency
+            sem = asyncio.Semaphore(16)
+
+            async def _delete_one(name: str) -> None:
+                async with sem:
+                    await storage.delete(bucket_name, name)
+
             async def _delete_fn() -> None:
-                for blob_name in blob_names:
-                    await storage.delete(bucket_name, blob_name)
+                if blob_names:
+                    await asyncio.gather(*(_delete_one(name) for name in blob_names))
             delete_fn = _delete_fn
             await delete_fn()
         except Exception:  # pragma: no cover
@@ -673,7 +696,7 @@ class AsyncGSClient(AsyncClient):
             dst: Target GCS path
             follow_symlinks: If False, symlinks are copied as symlinks (not dereferenced)
         """
-        if not await self.exists(src):
+        if not await self.exists(src) and not await self.is_dir(src):
             raise FileNotFoundError(f"Source not found: {src}")
 
         if follow_symlinks and await self.is_symlink(src):
@@ -692,19 +715,21 @@ class AsyncGSClient(AsyncClient):
             tgt_prefix += "/"
 
         storage = await self._get_client()
+        src_blob_names: list[str] = []
+        async for page in self._iter_list_pages(src_bucket_name, params={"prefix": src_prefix}):
+            src_blob_names.extend(item["name"] for item in page.get("items", []))
 
-        # List all blobs with source prefix
-        blobs = await storage.list_objects(src_bucket_name, params={"prefix": src_prefix})
+        sem = asyncio.Semaphore(16)
 
-        for item in blobs.get("items", []):
-            src_blob_name = item["name"]
-            # Calculate relative path and target blob name
+        async def _copy_one(src_blob_name: str) -> None:
             rel_path = src_blob_name[len(src_prefix) :]
             tgt_blob_name = tgt_prefix + rel_path
+            async with sem:
+                data = await storage.download(src_bucket_name, src_blob_name)
+                await storage.upload(tgt_bucket_name, tgt_blob_name, data)
 
-            # Copy blob (read and write)
-            data = await storage.download(src_bucket_name, src_blob_name)
-            await storage.upload(tgt_bucket_name, tgt_blob_name, data)
+        if src_blob_names:
+            await asyncio.gather(*(_copy_one(name) for name in src_blob_names))
 
 
 class GSAsyncFileHandle(AsyncFileHandle):

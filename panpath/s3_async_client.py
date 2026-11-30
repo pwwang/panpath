@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import weakref
@@ -716,8 +717,8 @@ class AsyncS3Client(AsyncClient):
             dst: Target S3 path
             follow_symlinks: If False, symlinks are copied as symlinks (not dereferenced)
         """
-        # Check if source exists
-        if not await self.exists(src):
+        # Check if source exists (or is a prefix-only directory)
+        if not await self.exists(src) and not await self.is_dir(src):
             raise FileNotFoundError(f"Source not found: {src}")
 
         if follow_symlinks and await self.is_symlink(src):
@@ -739,6 +740,18 @@ class AsyncS3Client(AsyncClient):
         client = await self._get_client()
         # List all objects with source prefix
         paginator = client.get_paginator("list_objects_v2")
+        sem = asyncio.Semaphore(16)
+
+        async def _copy_one(src_key: str) -> None:
+            rel_path = src_key[len(src_prefix) :]
+            tgt_key = tgt_prefix + rel_path
+            async with sem:
+                await client.copy_object(
+                    Bucket=tgt_bucket,
+                    Key=tgt_key,
+                    CopySource={"Bucket": src_bucket, "Key": src_key},
+                )
+
         async for page in paginator.paginate(
             Bucket=src_bucket,
             Prefix=src_prefix,
@@ -746,18 +759,7 @@ class AsyncS3Client(AsyncClient):
             if "Contents" not in page:  # pragma: no cover
                 continue
 
-            for obj in page["Contents"]:
-                src_key = obj["Key"]
-                # Calculate relative path and target key
-                rel_path = src_key[len(src_prefix) :]
-                tgt_key = tgt_prefix + rel_path
-
-                # Copy object
-                await client.copy_object(
-                    Bucket=tgt_bucket,
-                    Key=tgt_key,
-                    CopySource={"Bucket": src_bucket, "Key": src_key},
-                )
+            await asyncio.gather(*(_copy_one(obj["Key"]) for obj in page["Contents"]))
 
 
 class S3AsyncFileHandle(AsyncFileHandle):

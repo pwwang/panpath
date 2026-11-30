@@ -529,7 +529,7 @@ class AsyncAzureBlobClient(AsyncClient):
             ignore_errors: If True, errors are ignored
             onerror: Async callable that accepts (function, path, excinfo)
         """
-        if not await self.exists(path):
+        if not await self.exists(path) and not await self.is_dir(path):
             if ignore_errors:
                 return
             else:
@@ -603,7 +603,7 @@ class AsyncAzureBlobClient(AsyncClient):
             dst: Target Azure path
             follow_symlinks: If False, symlinks are copied as symlinks (not dereferenced)
         """
-        if not await self.exists(src):
+        if not await self.exists(src) and not await self.is_dir(src):
             raise FileNotFoundError(f"Source not found: {src}")
 
         if follow_symlinks and await self.is_symlink(src):
