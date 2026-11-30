@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
+import os
 import time
 from typing import (
     Any,
@@ -460,6 +461,19 @@ class AsyncClient(Client, ABC):
     @abstractmethod
     async def list_dir(self, path: str) -> list[str]:
         """List directory contents."""
+
+    async def list_dir_details(self, path: str) -> List[Tuple[str, bool, Optional[os.stat_result]]]:
+        """List directory entries with ``(uri, is_dir, stat_result)`` metadata.
+
+        Backends override this to return directory status and object metadata from
+        a single paginated listing request without N+1 per-entry stat probes.
+        """
+        results: List[Tuple[str, bool, Optional[os.stat_result]]] = []
+        for entry in await self.list_dir(path):
+            entry_is_dir = await self.is_dir(entry)
+            st = None if entry_is_dir else await self.stat(entry)
+            results.append((entry, entry_is_dir, st))
+        return results
 
     @abstractmethod
     async def is_dir(self, path: str) -> bool:

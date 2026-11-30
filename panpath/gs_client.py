@@ -152,6 +152,8 @@ class GSClient(SyncClient):
         if blob is None:
             raise NoStatError(f"No stats available for {path}")
 
+        mtime = blob.updated.timestamp() if blob.updated is not None else None
+        ctime = blob.time_created.timestamp() if blob.time_created is not None else None
         return os.stat_result(
             (  # type: ignore[arg-type]
                 None,  # mode
@@ -161,9 +163,9 @@ class GSClient(SyncClient):
                 None,  # uid,
                 None,  # gid,
                 blob.size,  # size,
-                blob.updated,  # atime,
-                blob.updated,  # mtime,
-                blob.time_created,  # ctime,
+                mtime,  # atime,
+                mtime,  # mtime,
+                ctime,  # ctime,
             )
         )
 

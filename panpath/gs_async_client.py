@@ -34,6 +34,13 @@ except ImportError:
     ResponseError = Exception  # type: ignore[misc, assignment, unused-ignore]
 
 
+def _parse_iso_timestamp(value: Optional[str]) -> Optional[float]:
+    """Parse an ISO-8601 timestamp string into POSIX seconds."""
+    if not value:
+        return None
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
 def _map_response_error(exception: ResponseError, path: str) -> Optional[OSError]:
     """Map GCS HTTP error statuses to standard OS exceptions."""
     status = getattr(exception, "status", None)
@@ -195,6 +202,56 @@ class AsyncGSClient(AsyncClient):
 
         return results
 
+    async def list_dir_details(self, path: str) -> list[tuple[str, bool, Optional[os.stat_result]]]:
+        """List GCS entries with ``(uri, is_dir, stat_result)`` from a single paginated listing."""
+        bucket_name, prefix = self.__class__._parse_path(path)
+        if prefix and not prefix.endswith("/"):
+            prefix += "/"
+
+        results: list[tuple[str, bool, Optional[os.stat_result]]] = []
+        seen: set[str] = set()
+        try:
+            async for blobs in self._iter_list_pages(
+                bucket_name, params={"prefix": prefix, "delimiter": "/"}
+            ):
+                for prefix_item in blobs.get("prefixes", []):
+                    entry = f"{self.prefix[0]}://{bucket_name}/{prefix_item.rstrip('/')}"
+                    if entry not in seen:
+                        seen.add(entry)
+                        results.append((entry, True, None))
+
+                for item in blobs.get("items", []):
+                    name = item["name"]
+                    if name == prefix:
+                        continue
+                    is_dir = name.endswith("/")
+                    clean_name = name.rstrip("/") if is_dir else name
+                    entry = f"{self.prefix[0]}://{bucket_name}/{clean_name}"
+                    if entry in seen:
+                        continue
+                    seen.add(entry)
+                    mtime = _parse_iso_timestamp(item.get("updated"))
+                    ctime = _parse_iso_timestamp(item.get("timeCreated"))
+                    st = os.stat_result(
+                        (  # type: ignore[arg-type]
+                            None,
+                            None,
+                            f"{self.prefix[0]}://",
+                            None,
+                            None,
+                            None,
+                            int(item.get("size", 0)),
+                            mtime,
+                            mtime,
+                            ctime,
+                        )
+                    )
+                    results.append((entry, is_dir, st))
+        except Exception:  # pragma: no cover
+            pass
+
+        return results
+
     async def is_dir(self, path: str) -> bool:
         """Check if GCS path is a directory."""
         storage = await self._get_client()
@@ -241,16 +298,8 @@ class AsyncGSClient(AsyncClient):
         if not metadata:  # pragma: no cover
             raise NoStatError(str(path))
 
-        ctime = (
-            None
-            if "timeCreated" not in metadata
-            else datetime.datetime.fromisoformat(metadata["timeCreated"].replace("Z", "+00:00"))
-        )
-        mtime = (
-            None
-            if "updated" not in metadata
-            else datetime.datetime.fromisoformat(metadata["updated"].replace("Z", "+00:00"))
-        )
+        ctime = _parse_iso_timestamp(metadata.get("timeCreated"))
+        mtime = _parse_iso_timestamp(metadata.get("updated"))
         return os.stat_result(
             (  # type: ignore[arg-type]
                 None,  # mode

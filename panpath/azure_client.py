@@ -167,11 +167,11 @@ class AzureBlobClient(SyncClient):
                     None,  # gid,
                     props.size,  # size,
                     # atime
-                    props.last_modified,
+                    props.last_modified.timestamp() if props.last_modified else None,
                     # mtime
-                    props.last_modified,
+                    props.last_modified.timestamp() if props.last_modified else None,
                     # ctime
-                    props.creation_time,
+                    props.creation_time.timestamp() if props.creation_time else None,
                 )
             )
 

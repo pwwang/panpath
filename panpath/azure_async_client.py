@@ -150,6 +150,55 @@ class AsyncAzureBlobClient(AsyncClient):
 
         return results
 
+    async def list_dir_details(
+        self, path: str
+    ) -> list[tuple[str, bool, Optional[os.stat_result]]]:
+        """List Azure entries with ``(uri, is_dir, stat_result)`` from a single walk_blobs."""
+        client = await self._get_client()
+        container_name, prefix = self.__class__._parse_path(path)
+        if prefix and not prefix.endswith("/"):
+            prefix += "/"
+
+        container_client = client.get_container_client(container_name)
+        results: list[tuple[str, bool, Optional[os.stat_result]]] = []
+        seen: set[str] = set()
+        async for item in container_client.walk_blobs(name_starts_with=prefix, delimiter="/"):
+            if hasattr(item, "name"):
+                name = item.name
+                if name == prefix:
+                    continue
+                is_dir = name.endswith("/")
+                clean_name = name.rstrip("/") if is_dir else name
+                entry = f"{self.prefix[0]}://{container_name}/{clean_name}"
+                if entry in seen:
+                    continue
+                seen.add(entry)
+                lm = getattr(item, "last_modified", None)
+                ct = getattr(item, "creation_time", None)
+                mtime = lm.timestamp() if lm else None
+                ctime = ct.timestamp() if ct else None
+                st = os.stat_result(
+                    (  # type: ignore[arg-type]
+                        None,
+                        None,
+                        f"{self.prefix[0]}://",
+                        None,
+                        None,
+                        None,
+                        int(getattr(item, "size", 0) or 0),
+                        mtime,
+                        mtime,
+                        ctime,
+                    )
+                )
+                results.append((entry, is_dir, st))
+            else:  # pragma: no cover
+                entry = f"{self.prefix[0]}://{container_name}/{item.prefix.rstrip('/')}"  # type: ignore[union-attr]
+                if entry not in seen:
+                    seen.add(entry)
+                    results.append((entry, True, None))
+        return results
+
     async def is_dir(self, path: str) -> bool:
         """Check if Azure path is a directory."""
         client = await self._get_client()
@@ -197,11 +246,11 @@ class AsyncAzureBlobClient(AsyncClient):
                     None,  # gid,
                     props.size,  # size,
                     # atime
-                    props.last_modified,
+                    props.last_modified.timestamp() if props.last_modified else None,
                     # mtime
-                    props.last_modified,
+                    props.last_modified.timestamp() if props.last_modified else None,
                     # ctime
-                    props.creation_time,
+                    props.creation_time.timestamp() if props.creation_time else None,
                 )
             )
 

@@ -184,6 +184,51 @@ class AsyncS3Client(AsyncClient):
                     results.append(f"{self.prefix[0]}://{bucket}/{key}")
         return results
 
+    async def list_dir_details(self, path: str) -> list[tuple[str, bool, Optional[os.stat_result]]]:
+        """List S3 entries with ``(uri, is_dir, stat_result)`` from paginated ``list_objects_v2``."""
+        bucket, prefix = self.__class__._parse_path(path)
+        if prefix and not prefix.endswith("/"):
+            prefix += "/"
+
+        results: list[tuple[str, bool, Optional[os.stat_result]]] = []
+        seen: set[str] = set()
+        client = await self._get_client()
+        paginator = client.get_paginator("list_objects_v2")
+        async for page in paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"):
+            for common_prefix in page.get("CommonPrefixes", []):
+                entry = f"{self.prefix[0]}://{bucket}/{common_prefix['Prefix'].rstrip('/')}"
+                if entry not in seen:
+                    seen.add(entry)
+                    results.append((entry, True, None))
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                if key == prefix:
+                    continue
+                is_dir = key.endswith("/")
+                clean_key = key.rstrip("/") if is_dir else key
+                entry = f"{self.prefix[0]}://{bucket}/{clean_key}"
+                if entry in seen:
+                    continue
+                seen.add(entry)
+                lm = obj.get("LastModified")
+                mtime = lm.timestamp() if lm is not None else None
+                st = os.stat_result(
+                    (  # type: ignore[arg-type]
+                        None,
+                        None,
+                        f"{self.prefix[0]}://",
+                        None,
+                        None,
+                        None,
+                        int(obj.get("Size", 0)),
+                        None,
+                        mtime,
+                        None,
+                    )
+                )
+                results.append((entry, is_dir, st))
+        return results
+
     async def is_dir(self, path: str) -> bool:
         """Check if S3 path is a directory."""
         bucket, key = self.__class__._parse_path(path)
