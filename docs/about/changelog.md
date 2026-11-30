@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.14]
+
+- fix(tests): unbreak CI under moto 5.2.6 request-only setup_class (#9)
+- fix: paginate GCS async listings and support markerless/concurrent tree ops
+- perf: use server-side rewriteTo copy on GCS and optimize cross-storage chunking
+- feat,fix: add AsyncClient.list_dir_details and normalize cloud stat timestamps
+- perf: support HTTP Range stream opens and large forward seek reopens
+- test: add S3 and offline unit tests for pagination, timestamps, range reads, and copy
+
 ## [0.4.13]
 
 - fix: preserve existing cloud object content and metadata on `touch(exist_ok=True)` across all sync/async cloud clients
