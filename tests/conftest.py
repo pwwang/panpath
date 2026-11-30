@@ -193,7 +193,9 @@ def _patch_s3_underscore_metadata() -> None:
 
     original_setup_class = S3Response.setup_class
 
-    def setup_class(self, request, full_url, headers):
+    # Defaults exist because moto 5.2.6 calls setup_class(request), while earlier
+    # versions pass all three arguments.
+    def setup_class(self, request, full_url=None, headers=None):
         original_setup_class(self, request, full_url, headers)
         dropped = request.environ.get(environ_key)
         if dropped:

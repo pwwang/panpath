@@ -79,3 +79,4 @@ site/
 gac_key.json
 examples/
 instructions/
+.claude/
