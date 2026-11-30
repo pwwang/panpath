@@ -2210,6 +2210,8 @@
         <span class="k">if</span> <span class="n">blob</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="n">NoStatError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"No stats available for </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
+        <span class="n">mtime</span> <span class="o">=</span> <span class="n">blob</span><span class="o">.</span><span class="n">updated</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span> <span class="k">if</span> <span class="n">blob</span><span class="o">.</span><span class="n">updated</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="n">ctime</span> <span class="o">=</span> <span class="n">blob</span><span class="o">.</span><span class="n">time_created</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span> <span class="k">if</span> <span class="n">blob</span><span class="o">.</span><span class="n">time_created</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="k">return</span> <span class="n">os</span><span class="o">.</span><span class="n">stat_result</span><span class="p">(</span>
             <span class="p">(</span>  <span class="c1"># type: ignore[arg-type]</span>
                 <span class="kc">None</span><span class="p">,</span>  <span class="c1"># mode</span>
@@ -2219,9 +2221,9 @@
                 <span class="kc">None</span><span class="p">,</span>  <span class="c1"># uid,</span>
                 <span class="kc">None</span><span class="p">,</span>  <span class="c1"># gid,</span>
                 <span class="n">blob</span><span class="o">.</span><span class="n">size</span><span class="p">,</span>  <span class="c1"># size,</span>
-                <span class="n">blob</span><span class="o">.</span><span class="n">updated</span><span class="p">,</span>  <span class="c1"># atime,</span>
-                <span class="n">blob</span><span class="o">.</span><span class="n">updated</span><span class="p">,</span>  <span class="c1"># mtime,</span>
-                <span class="n">blob</span><span class="o">.</span><span class="n">time_created</span><span class="p">,</span>  <span class="c1"># ctime,</span>
+                <span class="n">mtime</span><span class="p">,</span>  <span class="c1"># atime,</span>
+                <span class="n">mtime</span><span class="p">,</span>  <span class="c1"># mtime,</span>
+                <span class="n">ctime</span><span class="p">,</span>  <span class="c1"># ctime,</span>
             <span class="p">)</span>
         <span class="p">)</span>
 

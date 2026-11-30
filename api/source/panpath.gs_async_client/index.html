@@ -2060,6 +2060,7 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">datetime</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
@@ -2088,7 +2089,14 @@
     <span class="n">HAS_GCLOUD_AIO</span> <span class="o">=</span> <span class="kc">True</span>
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>
     <span class="n">HAS_GCLOUD_AIO</span> <span class="o">=</span> <span class="kc">False</span>
-    <span class="n">ResponseError</span> <span class="o">=</span> <span class="ne">Exception</span>  <span class="c1"># type: ignore[misc, assignment]</span>
+    <span class="n">ResponseError</span> <span class="o">=</span> <span class="ne">Exception</span>  <span class="c1"># type: ignore[misc, assignment, unused-ignore]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_parse_iso_timestamp</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Parse an ISO-8601 timestamp string into POSIX seconds."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">value</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">datetime</span><span class="o">.</span><span class="n">datetime</span><span class="o">.</span><span class="n">fromisoformat</span><span class="p">(</span><span class="n">value</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"Z"</span><span class="p">,</span> <span class="s2">"+00:00"</span><span class="p">))</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_map_response_error</span><span class="p">(</span><span class="n">exception</span><span class="p">:</span> <span class="n">ResponseError</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">OSError</span><span class="p">]:</span>
@@ -2202,30 +2210,101 @@
                 <span class="k">raise</span> <span class="n">mapped</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
             <span class="k">raise</span>
 
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_iter_list_pages</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">bucket_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AsyncGenerator</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="kc">None</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Iterate through paginated GCS ``list_objects`` responses."""</span>
+        <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
+        <span class="n">page_params</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">params</span><span class="p">)</span> <span class="k">if</span> <span class="n">params</span> <span class="k">else</span> <span class="p">{}</span>
+        <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
+            <span class="n">response</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="n">page_params</span><span class="p">)</span>
+            <span class="k">yield</span> <span class="n">response</span>
+            <span class="n">next_token</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"nextPageToken"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">next_token</span><span class="p">:</span>
+                <span class="k">break</span>
+            <span class="n">page_params</span><span class="p">[</span><span class="s2">"pageToken"</span><span class="p">]</span> <span class="o">=</span> <span class="n">next_token</span>
+
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">list_dir</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span><span id="panpath.gs_async_client.AsyncGSClient.list_dir"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.list_dir" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.list_dir">DOCS</a>
 <span class="w">        </span><span class="sd">"""List GCS blobs with prefix."""</span>
-        <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
         <span class="n">bucket_name</span><span class="p">,</span> <span class="n">prefix</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">prefix</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">prefix</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">):</span>
             <span class="n">prefix</span> <span class="o">+=</span> <span class="s2">"/"</span>
 
         <span class="n">results</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="n">seen</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
         <span class="k">try</span><span class="p">:</span>
-            <span class="n">blobs</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span>
+            <span class="k">async</span> <span class="k">for</span> <span class="n">blobs</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span>
                 <span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">prefix</span><span class="p">,</span> <span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span>
-            <span class="p">)</span>
+            <span class="p">):</span>
+                <span class="c1"># Add prefixes (directories)</span>
+                <span class="k">for</span> <span class="n">prefix_item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"prefixes"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">entry</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">prefix_item</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+                    <span class="k">if</span> <span class="n">entry</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                        <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
+                        <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
 
-            <span class="c1"># Add prefixes (directories)</span>
-            <span class="k">for</span> <span class="n">prefix_item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"prefixes"</span><span class="p">,</span> <span class="p">[]):</span>
-                <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">prefix_item</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                <span class="c1"># Add items (files)</span>
+                <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="n">name</span> <span class="o">!=</span> <span class="n">prefix</span><span class="p">:</span>
+                        <span class="n">entry</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span>
+                        <span class="k">if</span> <span class="n">entry</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                            <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
+                            <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
 
-            <span class="c1"># Add items (files)</span>
-            <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
-                <span class="n">name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
-                <span class="k">if</span> <span class="n">name</span> <span class="o">!=</span> <span class="n">prefix</span><span class="p">:</span>
-                    <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>  <span class="c1"># pragma: no cover</span>
+            <span class="k">pass</span>
 
+        <span class="k">return</span> <span class="n">results</span>
+
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">list_dir_details</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bool</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">os</span><span class="o">.</span><span class="n">stat_result</span><span class="p">]]]:</span><span id="panpath.gs_async_client.AsyncGSClient.list_dir_details"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.list_dir_details" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.list_dir_details">DOCS</a>
+<span class="w">        </span><span class="sd">"""List GCS entries with ``(uri, is_dir, stat_result)`` from a single paginated listing."""</span>
+        <span class="n">bucket_name</span><span class="p">,</span> <span class="n">prefix</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">prefix</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">prefix</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">):</span>
+            <span class="n">prefix</span> <span class="o">+=</span> <span class="s2">"/"</span>
+
+        <span class="n">results</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bool</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">os</span><span class="o">.</span><span class="n">stat_result</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="n">seen</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">async</span> <span class="k">for</span> <span class="n">blobs</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span>
+                <span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">prefix</span><span class="p">,</span> <span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span>
+            <span class="p">):</span>
+                <span class="k">for</span> <span class="n">prefix_item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"prefixes"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">entry</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">prefix_item</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s1">'/'</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+                    <span class="k">if</span> <span class="n">entry</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                        <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
+                        <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">entry</span><span class="p">,</span> <span class="kc">True</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+
+                <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="n">prefix</span><span class="p">:</span>
+                        <span class="k">continue</span>
+                    <span class="n">is_dir</span> <span class="o">=</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">)</span>
+                    <span class="n">clean_name</span> <span class="o">=</span> <span class="n">name</span><span class="o">.</span><span class="n">rstrip</span><span class="p">(</span><span class="s2">"/"</span><span class="p">)</span> <span class="k">if</span> <span class="n">is_dir</span> <span class="k">else</span> <span class="n">name</span>
+                    <span class="n">entry</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">clean_name</span><span class="si">}</span><span class="s2">"</span>
+                    <span class="k">if</span> <span class="n">entry</span> <span class="ow">in</span> <span class="n">seen</span><span class="p">:</span>
+                        <span class="k">continue</span>
+                    <span class="n">seen</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span>
+                    <span class="n">mtime</span> <span class="o">=</span> <span class="n">_parse_iso_timestamp</span><span class="p">(</span><span class="n">item</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"updated"</span><span class="p">))</span>
+                    <span class="n">ctime</span> <span class="o">=</span> <span class="n">_parse_iso_timestamp</span><span class="p">(</span><span class="n">item</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"timeCreated"</span><span class="p">))</span>
+                    <span class="n">st</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">stat_result</span><span class="p">(</span>
+                        <span class="p">(</span>  <span class="c1"># type: ignore[arg-type]</span>
+                            <span class="kc">None</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">,</span>
+                            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://"</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">,</span>
+                            <span class="nb">int</span><span class="p">(</span><span class="n">item</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"size"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)),</span>
+                            <span class="n">mtime</span><span class="p">,</span>
+                            <span class="n">mtime</span><span class="p">,</span>
+                            <span class="n">ctime</span><span class="p">,</span>
+                        <span class="p">)</span>
+                    <span class="p">)</span>
+                    <span class="n">results</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">entry</span><span class="p">,</span> <span class="n">is_dir</span><span class="p">,</span> <span class="n">st</span><span class="p">))</span>
         <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>  <span class="c1"># pragma: no cover</span>
             <span class="k">pass</span>
 
@@ -2277,16 +2356,8 @@
         <span class="k">if</span> <span class="ow">not</span> <span class="n">metadata</span><span class="p">:</span>  <span class="c1"># pragma: no cover</span>
             <span class="k">raise</span> <span class="n">NoStatError</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">))</span>
 
-        <span class="n">ctime</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="kc">None</span>
-            <span class="k">if</span> <span class="s2">"timeCreated"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">metadata</span>
-            <span class="k">else</span> <span class="n">datetime</span><span class="o">.</span><span class="n">datetime</span><span class="o">.</span><span class="n">fromisoformat</span><span class="p">(</span><span class="n">metadata</span><span class="p">[</span><span class="s2">"timeCreated"</span><span class="p">]</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"Z"</span><span class="p">,</span> <span class="s2">"+00:00"</span><span class="p">))</span>
-        <span class="p">)</span>
-        <span class="n">mtime</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="kc">None</span>
-            <span class="k">if</span> <span class="s2">"updated"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">metadata</span>
-            <span class="k">else</span> <span class="n">datetime</span><span class="o">.</span><span class="n">datetime</span><span class="o">.</span><span class="n">fromisoformat</span><span class="p">(</span><span class="n">metadata</span><span class="p">[</span><span class="s2">"updated"</span><span class="p">]</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"Z"</span><span class="p">,</span> <span class="s2">"+00:00"</span><span class="p">))</span>
-        <span class="p">)</span>
+        <span class="n">ctime</span> <span class="o">=</span> <span class="n">_parse_iso_timestamp</span><span class="p">(</span><span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"timeCreated"</span><span class="p">))</span>
+        <span class="n">mtime</span> <span class="o">=</span> <span class="n">_parse_iso_timestamp</span><span class="p">(</span><span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"updated"</span><span class="p">))</span>
         <span class="k">return</span> <span class="n">os</span><span class="o">.</span><span class="n">stat_result</span><span class="p">(</span>
             <span class="p">(</span>  <span class="c1"># type: ignore[arg-type]</span>
                 <span class="kc">None</span><span class="p">,</span>  <span class="c1"># mode</span>
@@ -2465,17 +2536,11 @@
         <span class="kn">from</span><span class="w"> </span><span class="nn">fnmatch</span><span class="w"> </span><span class="kn">import</span> <span class="n">fnmatch</span>
 
         <span class="n">bucket_name</span><span class="p">,</span> <span class="n">prefix</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
-        <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
 
         <span class="c1"># Handle recursive patterns</span>
         <span class="k">if</span> <span class="s2">"**"</span> <span class="ow">in</span> <span class="n">pattern</span><span class="p">:</span>
             <span class="c1"># Recursive search - list all blobs under prefix</span>
             <span class="n">blob_prefix</span> <span class="o">=</span> <span class="n">prefix</span> <span class="k">if</span> <span class="n">prefix</span> <span class="k">else</span> <span class="kc">None</span>
-            <span class="n">response</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span>
-                <span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">blob_prefix</span><span class="p">}</span> <span class="k">if</span> <span class="n">blob_prefix</span> <span class="k">else</span> <span class="p">{}</span>
-            <span class="p">)</span>
-            <span class="n">items</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[])</span>
-
             <span class="c1"># Extract the pattern part after **</span>
             <span class="n">pattern_parts</span> <span class="o">=</span> <span class="n">pattern</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"**/"</span><span class="p">)</span>
             <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">pattern_parts</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
@@ -2483,25 +2548,24 @@
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">file_pattern</span> <span class="o">=</span> <span class="s2">"*"</span>
 
-            <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">items</span><span class="p">:</span>
-                <span class="n">blob_name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
-                <span class="k">if</span> <span class="n">fnmatch</span><span class="p">(</span><span class="n">blob_name</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"*</span><span class="si">{</span><span class="n">file_pattern</span><span class="si">}</span><span class="s2">"</span><span class="p">):</span>
-                    <span class="k">yield</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">blob_name</span><span class="si">}</span><span class="s2">"</span>
+            <span class="k">async</span> <span class="k">for</span> <span class="n">response</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span>
+                <span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">blob_prefix</span><span class="p">}</span> <span class="k">if</span> <span class="n">blob_prefix</span> <span class="k">else</span> <span class="p">{}</span>
+            <span class="p">):</span>
+                <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">blob_name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="n">fnmatch</span><span class="p">(</span><span class="n">blob_name</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"*</span><span class="si">{</span><span class="n">file_pattern</span><span class="si">}</span><span class="s2">"</span><span class="p">):</span>
+                        <span class="k">yield</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">blob_name</span><span class="si">}</span><span class="s2">"</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="c1"># Non-recursive - list blobs with delimiter</span>
             <span class="n">blob_prefix</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prefix</span><span class="si">}</span><span class="s2">/"</span> <span class="k">if</span> <span class="n">prefix</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">prefix</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">)</span> <span class="k">else</span> <span class="n">prefix</span>
-            <span class="n">response</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span>
-                <span class="n">bucket_name</span><span class="p">,</span>
-                <span class="n">params</span><span class="o">=</span><span class="p">(</span>
-                    <span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">blob_prefix</span><span class="p">,</span> <span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span> <span class="k">if</span> <span class="n">blob_prefix</span> <span class="k">else</span> <span class="p">{</span><span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span>
-                <span class="p">),</span>
+            <span class="n">params</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">blob_prefix</span><span class="p">,</span> <span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span> <span class="k">if</span> <span class="n">blob_prefix</span> <span class="k">else</span> <span class="p">{</span><span class="s2">"delimiter"</span><span class="p">:</span> <span class="s2">"/"</span><span class="p">}</span>
             <span class="p">)</span>
-            <span class="n">items</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[])</span>
-
-            <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">items</span><span class="p">:</span>
-                <span class="n">blob_name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
-                <span class="k">if</span> <span class="n">fnmatch</span><span class="p">(</span><span class="n">blob_name</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">blob_prefix</span><span class="si">}{</span><span class="n">pattern</span><span class="si">}</span><span class="s2">"</span><span class="p">):</span>
-                    <span class="k">yield</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">blob_name</span><span class="si">}</span><span class="s2">"</span>
+            <span class="k">async</span> <span class="k">for</span> <span class="n">response</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="n">params</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
+                    <span class="n">blob_name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="n">fnmatch</span><span class="p">(</span><span class="n">blob_name</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">blob_prefix</span><span class="si">}{</span><span class="n">pattern</span><span class="si">}</span><span class="s2">"</span><span class="p">):</span>
+                        <span class="k">yield</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">blob_name</span><span class="si">}</span><span class="s2">"</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">walk</span><span class="p">(</span>  <span class="c1"># type: ignore[override]</span><span id="panpath.gs_async_client.AsyncGSClient.walk"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.walk" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.walk">DOCS</a>
         <span class="bp">self</span><span class="p">,</span>
@@ -2517,17 +2581,17 @@
 <span class="sd">        """</span>
 
         <span class="n">bucket_name</span><span class="p">,</span> <span class="n">blob_prefix</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
-        <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
 
         <span class="c1"># List all blobs under prefix</span>
         <span class="n">prefix</span> <span class="o">=</span> <span class="n">blob_prefix</span> <span class="k">if</span> <span class="n">blob_prefix</span> <span class="k">else</span> <span class="s2">""</span>
         <span class="k">if</span> <span class="n">prefix</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">prefix</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">):</span>
             <span class="n">prefix</span> <span class="o">+=</span> <span class="s2">"/"</span>
 
-        <span class="n">response</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span>
+        <span class="n">items</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">async</span> <span class="k">for</span> <span class="n">response</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span>
             <span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">prefix</span><span class="p">}</span> <span class="k">if</span> <span class="n">prefix</span> <span class="k">else</span> <span class="p">{}</span>
-        <span class="p">)</span>
-        <span class="n">items</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[])</span>
+        <span class="p">):</span>
+            <span class="n">items</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]))</span>
 
         <span class="c1"># Organize into directory structure</span>
         <span class="n">dirs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># dirpath -&gt; (subdirs, files)</span>
@@ -2598,6 +2662,38 @@
         <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
         <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">blob_name</span><span class="p">,</span> <span class="sa">b</span><span class="s2">""</span><span class="p">)</span>
 
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_copy_blob_server_side</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">storage</span><span class="p">:</span> <span class="n">Storage</span><span class="p">,</span>
+        <span class="n">src</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">src_bucket</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">src_blob</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">tgt_bucket</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">tgt_blob</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Copy a GCS object using server-side rewriteTo, falling back only if unsupported."""</span>
+        <span class="n">copy_fn</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">storage</span><span class="p">,</span> <span class="s2">"copy"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">copy_fn</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">await</span> <span class="n">copy_fn</span><span class="p">(</span><span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">,</span> <span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">new_name</span><span class="o">=</span><span class="n">tgt_blob</span><span class="p">)</span>
+                <span class="k">return</span>
+            <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+                <span class="n">status</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="s2">"status"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">status</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">405</span><span class="p">,</span> <span class="mi">501</span><span class="p">):</span>
+                    <span class="n">mapped</span> <span class="o">=</span> <span class="n">_map_response_error</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s2">"ResponseError"</span><span class="p">,</span> <span class="n">e</span><span class="p">),</span> <span class="n">src</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">mapped</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="k">raise</span> <span class="n">mapped</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
+                    <span class="k">raise</span>
+
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span><span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="n">mapped</span> <span class="o">=</span> <span class="n">_map_response_error</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s2">"ResponseError"</span><span class="p">,</span> <span class="n">e</span><span class="p">),</span> <span class="n">src</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">mapped</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="n">mapped</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
+            <span class="k">raise</span>
+        <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">tgt_blob</span><span class="p">,</span> <span class="n">data</span><span class="p">)</span>
+
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">rename</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">src</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">dst</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.gs_async_client.AsyncGSClient.rename"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.rename" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.rename">DOCS</a>
 <span class="w">        </span><span class="sd">"""Rename/move file.</span>
 
@@ -2609,15 +2705,14 @@
         <span class="n">tgt_bucket_name</span><span class="p">,</span> <span class="n">tgt_blob_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">dst</span><span class="p">)</span>
 
         <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
-
-        <span class="c1"># Copy blob (read then write)</span>
-        <span class="k">try</span><span class="p">:</span>
-            <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">src_blob_name</span><span class="p">)</span>
-        <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
-            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="s2">"status"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="o">==</span> <span class="mi">404</span><span class="p">:</span>
-                <span class="k">raise</span> <span class="ne">FileNotFoundError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Source not found: </span><span class="si">{</span><span class="n">src</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
-            <span class="k">raise</span>
-        <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">tgt_bucket_name</span><span class="p">,</span> <span class="n">tgt_blob_name</span><span class="p">,</span> <span class="n">data</span><span class="p">)</span>
+        <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_copy_blob_server_side</span><span class="p">(</span>
+            <span class="n">storage</span><span class="p">,</span>
+            <span class="n">src</span><span class="p">,</span>
+            <span class="n">src_bucket_name</span><span class="p">,</span>
+            <span class="n">src_blob_name</span><span class="p">,</span>
+            <span class="n">tgt_bucket_name</span><span class="p">,</span>
+            <span class="n">tgt_blob_name</span><span class="p">,</span>
+        <span class="p">)</span>
 
         <span class="c1"># Delete source</span>
         <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">src_blob_name</span><span class="p">)</span>
@@ -2655,7 +2750,7 @@
 <span class="sd">            ignore_errors: If True, errors are ignored</span>
 <span class="sd">            onerror: Callable that accepts (function, path, excinfo)</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_dir</span><span class="p">(</span><span class="n">path</span><span class="p">):</span>
             <span class="k">if</span> <span class="n">ignore_errors</span><span class="p">:</span>
                 <span class="k">return</span>
             <span class="k">else</span><span class="p">:</span>
@@ -2677,14 +2772,22 @@
         <span class="k">try</span><span class="p">:</span>
             <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
 
-            <span class="c1"># List all blobs with this prefix</span>
-            <span class="n">blobs</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">prefix</span><span class="p">})</span>
-            <span class="n">blob_names</span> <span class="o">=</span> <span class="p">[</span><span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[])]</span>
+            <span class="c1"># List all blobs with this prefix across all pages</span>
+            <span class="n">blob_names</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+            <span class="k">async</span> <span class="k">for</span> <span class="n">page</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">prefix</span><span class="p">}):</span>
+                <span class="n">blob_names</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">page</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]))</span>
 
-            <span class="c1"># Delete all blobs</span>
+            <span class="c1"># Delete all blobs with bounded concurrency</span>
+            <span class="n">sem</span> <span class="o">=</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">Semaphore</span><span class="p">(</span><span class="mi">16</span><span class="p">)</span>
+
+            <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_delete_one</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">async</span> <span class="k">with</span> <span class="n">sem</span><span class="p">:</span>
+                    <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
+
             <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_delete_fn</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="k">for</span> <span class="n">blob_name</span> <span class="ow">in</span> <span class="n">blob_names</span><span class="p">:</span>
-                    <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">blob_name</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">blob_names</span><span class="p">:</span>
+                    <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">*</span><span class="p">(</span><span class="n">_delete_one</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">blob_names</span><span class="p">))</span>
+
             <span class="n">delete_fn</span> <span class="o">=</span> <span class="n">_delete_fn</span>
             <span class="k">await</span> <span class="n">delete_fn</span><span class="p">()</span>
         <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>  <span class="c1"># pragma: no cover</span>
@@ -2716,12 +2819,14 @@
         <span class="n">tgt_bucket_name</span><span class="p">,</span> <span class="n">tgt_blob_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_parse_path</span><span class="p">(</span><span class="n">dst</span><span class="p">)</span>
 
         <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
-
-        <span class="c1"># Read from source</span>
-        <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">src_blob_name</span><span class="p">)</span>
-
-        <span class="c1"># Write to target</span>
-        <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">tgt_bucket_name</span><span class="p">,</span> <span class="n">tgt_blob_name</span><span class="p">,</span> <span class="n">data</span><span class="p">)</span>
+        <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_copy_blob_server_side</span><span class="p">(</span>
+            <span class="n">storage</span><span class="p">,</span>
+            <span class="n">src</span><span class="p">,</span>
+            <span class="n">src_bucket_name</span><span class="p">,</span>
+            <span class="n">src_blob_name</span><span class="p">,</span>
+            <span class="n">tgt_bucket_name</span><span class="p">,</span>
+            <span class="n">tgt_blob_name</span><span class="p">,</span>
+        <span class="p">)</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">copytree</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">src</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">dst</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.gs_async_client.AsyncGSClient.copytree"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.copytree" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.copytree">DOCS</a>
 <span class="w">        </span><span class="sd">"""Copy directory tree to target recursively.</span>
@@ -2731,7 +2836,7 @@
 <span class="sd">            dst: Target GCS path</span>
 <span class="sd">            follow_symlinks: If False, symlinks are copied as symlinks (not dereferenced)</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">src</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">src</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_dir</span><span class="p">(</span><span class="n">src</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">FileNotFoundError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Source not found: </span><span class="si">{</span><span class="n">src</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">follow_symlinks</span> <span class="ow">and</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_symlink</span><span class="p">(</span><span class="n">src</span><span class="p">):</span>
@@ -2750,19 +2855,34 @@
             <span class="n">tgt_prefix</span> <span class="o">+=</span> <span class="s2">"/"</span>
 
         <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
+        <span class="n">src_blob_names</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">async</span> <span class="k">for</span> <span class="n">page</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_list_pages</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">src_prefix</span><span class="p">}):</span>
+            <span class="n">src_blob_names</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">page</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]))</span>
 
-        <span class="c1"># List all blobs with source prefix</span>
-        <span class="n">blobs</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">list_objects</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">params</span><span class="o">=</span><span class="p">{</span><span class="s2">"prefix"</span><span class="p">:</span> <span class="n">src_prefix</span><span class="p">})</span>
+        <span class="n">sem</span> <span class="o">=</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">Semaphore</span><span class="p">(</span><span class="mi">16</span><span class="p">)</span>
 
-        <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">blobs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"items"</span><span class="p">,</span> <span class="p">[]):</span>
-            <span class="n">src_blob_name</span> <span class="o">=</span> <span class="n">item</span><span class="p">[</span><span class="s2">"name"</span><span class="p">]</span>
-            <span class="c1"># Calculate relative path and target blob name</span>
+        <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_copy_one</span><span class="p">(</span><span class="n">src_blob_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">rel_path</span> <span class="o">=</span> <span class="n">src_blob_name</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">src_prefix</span><span class="p">)</span> <span class="p">:]</span>
             <span class="n">tgt_blob_name</span> <span class="o">=</span> <span class="n">tgt_prefix</span> <span class="o">+</span> <span class="n">rel_path</span>
+            <span class="k">async</span> <span class="k">with</span> <span class="n">sem</span><span class="p">:</span>
+                <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_copy_blob_server_side</span><span class="p">(</span>
+                    <span class="n">storage</span><span class="p">,</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">://</span><span class="si">{</span><span class="n">src_bucket_name</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">src_blob_name</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
+                    <span class="n">src_bucket_name</span><span class="p">,</span>
+                    <span class="n">src_blob_name</span><span class="p">,</span>
+                    <span class="n">tgt_bucket_name</span><span class="p">,</span>
+                    <span class="n">tgt_blob_name</span><span class="p">,</span>
+                <span class="p">)</span>
 
-            <span class="c1"># Copy blob (read and write)</span>
-            <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span><span class="n">src_bucket_name</span><span class="p">,</span> <span class="n">src_blob_name</span><span class="p">)</span>
-            <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">tgt_bucket_name</span><span class="p">,</span> <span class="n">tgt_blob_name</span><span class="p">,</span> <span class="n">data</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">src_blob_names</span><span class="p">:</span>
+            <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="o">*</span><span class="p">(</span><span class="n">_copy_one</span><span class="p">(</span><span class="n">name</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">src_blob_names</span><span class="p">))</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_EmptyGSStream</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Empty stream returned when a range request starts at or past EOF."""</span>
+
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">read</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span>
+        <span class="k">return</span> <span class="sa">b</span><span class="s2">""</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">GSAsyncFileHandle</span><span class="p">(</span><span class="n">AsyncFileHandle</span><span class="p">):</span><span id="panpath.gs_async_client.GSAsyncFileHandle"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.GSAsyncFileHandle" href="../../panpath.gs_async_client/#panpath.gs_async_client.GSAsyncFileHandle">DOCS</a>
@@ -2777,6 +2897,22 @@
             <span class="bp">self</span><span class="o">.</span><span class="n">_bucket</span><span class="p">,</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_blob</span><span class="p">,</span>
         <span class="p">)</span>
+
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_create_stream_at</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">offset</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">):</span>  <span class="c1"># type: ignore[no-untyped-def]</span>
+<span class="w">        </span><span class="sd">"""Create a ranged GSAsyncReadStream starting at ``offset`` bytes."""</span>
+        <span class="k">if</span> <span class="n">offset</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">return</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_create_stream</span><span class="p">()</span>  <span class="c1"># type: ignore[no-untyped-call]</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">return</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span><span class="o">.</span><span class="n">download_stream</span><span class="p">(</span>  <span class="c1"># type: ignore[union-attr]</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_bucket</span><span class="p">,</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_blob</span><span class="p">,</span>
+                <span class="n">headers</span><span class="o">=</span><span class="p">{</span><span class="s2">"Range"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"bytes=</span><span class="si">{</span><span class="n">offset</span><span class="si">}</span><span class="s2">-"</span><span class="p">},</span>
+            <span class="p">)</span>
+        <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="s2">"status"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="o">==</span> <span class="mi">416</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_eof</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">return</span> <span class="n">_EmptyGSStream</span><span class="p">()</span>
+            <span class="k">raise</span>
 
     <span class="nd">@classmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_exception_as_filenotfound</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">exception</span><span class="p">:</span> <span class="ne">Exception</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>

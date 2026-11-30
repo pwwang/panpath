@@ -2612,7 +2612,11 @@
             <span class="c1"># If following symlinks, read the target and copy that instead</span>
             <span class="n">src_path</span> <span class="o">=</span> <span class="n">src_path</span><span class="o">.</span><span class="n">readlink</span><span class="p">()</span>
 
-        <span class="k">with</span> <span class="n">src_path</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">src_file</span><span class="p">,</span> <span class="n">dst_path</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">dst_file</span><span class="p">:</span>
+        <span class="n">write_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dst_path</span><span class="p">,</span> <span class="n">CloudPath</span><span class="p">):</span>
+            <span class="n">write_kwargs</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"chunk_size"</span><span class="p">:</span> <span class="n">chunk_size</span><span class="p">,</span> <span class="s2">"upload_interval"</span><span class="p">:</span> <span class="mi">0</span><span class="p">}</span>
+
+        <span class="k">with</span> <span class="n">src_path</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">src_file</span><span class="p">,</span> <span class="n">dst_path</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="s2">"wb"</span><span class="p">,</span> <span class="o">**</span><span class="n">write_kwargs</span><span class="p">)</span> <span class="k">as</span> <span class="n">dst_file</span><span class="p">:</span>
             <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
                 <span class="n">chunk</span> <span class="o">=</span> <span class="n">src_file</span><span class="o">.</span><span class="n">read</span><span class="p">(</span><span class="n">chunk_size</span><span class="p">)</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">chunk</span><span class="p">:</span>
@@ -3000,8 +3004,12 @@
             <span class="c1"># If following symlinks, read the target and copy that instead</span>
             <span class="n">src_path</span> <span class="o">=</span> <span class="k">await</span> <span class="n">src_path</span><span class="o">.</span><span class="n">a_readlink</span><span class="p">()</span>
 
+        <span class="n">write_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dst_path</span><span class="p">,</span> <span class="n">CloudPath</span><span class="p">):</span>
+            <span class="n">write_kwargs</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"chunk_size"</span><span class="p">:</span> <span class="n">chunk_size</span><span class="p">,</span> <span class="s2">"upload_interval"</span><span class="p">:</span> <span class="mi">0</span><span class="p">}</span>
+
         <span class="k">async</span> <span class="k">with</span> <span class="n">src_path</span><span class="o">.</span><span class="n">a_open</span><span class="p">(</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">fsrc</span><span class="p">:</span>
-            <span class="k">async</span> <span class="k">with</span> <span class="n">dst_path</span><span class="o">.</span><span class="n">a_open</span><span class="p">(</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">fdst</span><span class="p">:</span>
+            <span class="k">async</span> <span class="k">with</span> <span class="n">dst_path</span><span class="o">.</span><span class="n">a_open</span><span class="p">(</span><span class="s2">"wb"</span><span class="p">,</span> <span class="o">**</span><span class="n">write_kwargs</span><span class="p">)</span> <span class="k">as</span> <span class="n">fdst</span><span class="p">:</span>
                 <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
                     <span class="n">buf</span> <span class="o">=</span> <span class="k">await</span> <span class="n">fsrc</span><span class="o">.</span><span class="n">read</span><span class="p">(</span><span class="n">chunk_size</span><span class="p">)</span>  <span class="c1"># Read in 1MB chunks</span>
                     <span class="k">if</span> <span class="ow">not</span> <span class="n">buf</span><span class="p">:</span>

@@ -2225,11 +2225,11 @@
                     <span class="kc">None</span><span class="p">,</span>  <span class="c1"># gid,</span>
                     <span class="n">props</span><span class="o">.</span><span class="n">size</span><span class="p">,</span>  <span class="c1"># size,</span>
                     <span class="c1"># atime</span>
-                    <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span><span class="p">,</span>
+                    <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span> <span class="k">if</span> <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
                     <span class="c1"># mtime</span>
-                    <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span><span class="p">,</span>
+                    <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span> <span class="k">if</span> <span class="n">props</span><span class="o">.</span><span class="n">last_modified</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
                     <span class="c1"># ctime</span>
-                    <span class="n">props</span><span class="o">.</span><span class="n">creation_time</span><span class="p">,</span>
+                    <span class="n">props</span><span class="o">.</span><span class="n">creation_time</span><span class="o">.</span><span class="n">timestamp</span><span class="p">()</span> <span class="k">if</span> <span class="n">props</span><span class="o">.</span><span class="n">creation_time</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
                 <span class="p">)</span>
             <span class="p">)</span>
 
