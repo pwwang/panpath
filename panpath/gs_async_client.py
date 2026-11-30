@@ -483,7 +483,6 @@ class AsyncGSClient(AsyncClient):
         if "**" in pattern:
             # Recursive search - list all blobs under prefix
             blob_prefix = prefix if prefix else None
-
             # Extract the pattern part after **
             pattern_parts = pattern.split("**/")
             if len(pattern_parts) > 1:
@@ -730,6 +729,7 @@ class AsyncGSClient(AsyncClient):
             async def _delete_fn() -> None:
                 if blob_names:
                     await asyncio.gather(*(_delete_one(name) for name in blob_names))
+
             delete_fn = _delete_fn
             await delete_fn()
         except Exception:  # pragma: no cover
@@ -820,6 +820,13 @@ class AsyncGSClient(AsyncClient):
             await asyncio.gather(*(_copy_one(name) for name in src_blob_names))
 
 
+class _EmptyGSStream:
+    """Empty stream returned when a range request starts at or past EOF."""
+
+    async def read(self, size: int = -1) -> bytes:
+        return b""
+
+
 class GSAsyncFileHandle(AsyncFileHandle):
     """Async file handle for GCS with chunked streaming support.
 
@@ -832,6 +839,22 @@ class GSAsyncFileHandle(AsyncFileHandle):
             self._bucket,
             self._blob,
         )
+
+    async def _create_stream_at(self, offset: int = 0):  # type: ignore[no-untyped-def]
+        """Create a ranged GSAsyncReadStream starting at ``offset`` bytes."""
+        if offset <= 0:
+            return await self._create_stream()  # type: ignore[no-untyped-call]
+        try:
+            return await self._client.download_stream(  # type: ignore[union-attr]
+                self._bucket,
+                self._blob,
+                headers={"Range": f"bytes={offset}-"},
+            )
+        except Exception as e:
+            if getattr(e, "status", None) == 416:
+                self._eof = True
+                return _EmptyGSStream()
+            raise
 
     @classmethod
     def _exception_as_filenotfound(cls, exception: Exception) -> bool:

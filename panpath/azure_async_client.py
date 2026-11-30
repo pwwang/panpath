@@ -711,6 +711,31 @@ class AzureAsyncFileHandle(AsyncFileHandle):
             ).download_blob()
         ).chunks()
 
+    async def _create_stream_at(self, offset: int = 0):  # type: ignore[no-untyped-def]
+        """Create async ranged read stream starting at ``offset`` bytes."""
+        if offset <= 0:
+            return await self._create_stream()  # type: ignore[no-untyped-call]
+        try:
+            return (
+                await self._client.get_blob_client(  # type: ignore[union-attr]
+                    self._bucket,
+                    self._blob,
+                ).download_blob(offset=offset)
+            ).chunks()
+        except Exception as e:
+            if (
+                getattr(e, "status_code", None) == 416
+                or getattr(e, "error_code", None) == "InvalidRange"
+            ):
+                self._eof = True
+
+                async def _empty() -> AsyncGenerator[bytes, None]:
+                    if False:
+                        yield b""
+
+                return _empty()
+            raise
+
     @classmethod
     def _exception_as_filenotfound(cls, exception: Exception) -> bool:
         """Check if exception indicates blob does not exist."""

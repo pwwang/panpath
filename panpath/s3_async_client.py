@@ -807,17 +807,44 @@ class AsyncS3Client(AsyncClient):
             await asyncio.gather(*(_copy_one(obj["Key"]) for obj in page["Contents"]))
 
 
+class _EmptyS3Stream:
+    """Empty stream returned when a range request starts at or past EOF."""
+
+    async def read(self, size: int = -1) -> bytes:
+        return b""
+
+
 class S3AsyncFileHandle(AsyncFileHandle):
     """Async file handle for S3 with streaming support.
 
     Uses aioboto3's streaming API to avoid loading entire files into memory.
     """
 
-    async def _create_stream(self) -> None:
+    async def _create_stream(self) -> Any:
         """Create the underlying stream for reading or writing."""
         client: AioBaseClient = await self._client_factory()
         response = await client.get_object(Bucket=self._bucket, Key=self._blob)
-        return response["Body"]  # type: ignore[no-any-return]
+        return response["Body"]
+
+    async def _create_stream_at(self, offset: int = 0) -> Any:
+        """Create a ranged S3 read stream starting at ``offset`` bytes."""
+        if offset <= 0:
+            return await self._create_stream()
+        client: AioBaseClient = await self._client_factory()
+        try:
+            response = await client.get_object(
+                Bucket=self._bucket,
+                Key=self._blob,
+                Range=f"bytes={offset}-",
+            )
+            return response["Body"]
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code")
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status == 416 or code in ("InvalidRange", "416"):
+                self._eof = True
+                return _EmptyS3Stream()
+            raise
 
     @classmethod
     def _exception_as_filenotfound(cls, exception: Exception) -> bool:

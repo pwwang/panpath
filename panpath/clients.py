@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
+import inspect
 import os
 import time
 from typing import (
@@ -626,6 +627,7 @@ class AsyncFileHandle(ABC):
         chunk_size: int = 4096,
         upload_warning_threshold: int = 100,
         upload_interval: float = 1.0,
+        offset: int = 0,
     ):
         """Initialize async file handle.
 
@@ -641,7 +643,10 @@ class AsyncFileHandle(ABC):
                 -1 to disable warning
             upload_interval: Minimum interval (in seconds) between uploads to avoid
                 rate limits (default: 1.0)
+            offset: Initial byte offset for streaming reads
         """
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
         self._client_factory = client_factory
         self._client: Optional[AsyncClient] = None
         self._bucket = bucket
@@ -656,6 +661,7 @@ class AsyncFileHandle(ABC):
         self._first_write = True  # Track if this is the first write (for 'w' mode clearing)
         self._upload_interval = upload_interval
         self._last_upload_time: Optional[float] = None
+        self._initial_offset = offset
 
         # For write modes
         self._write_buffer: Union[bytearray, List[str]] = bytearray() if "b" in mode else []
@@ -684,6 +690,31 @@ class AsyncFileHandle(ABC):
     @abstractmethod
     async def _create_stream(self) -> Any:
         """Create and return the underlying async stream for reading."""
+
+    async def _create_stream_at(self, offset: int = 0) -> Any:  # pragma: no cover
+        """Create an async read stream starting at ``offset`` bytes."""
+        return await self._create_stream()
+
+    async def _close_stream(self) -> None:
+        """Close the active read stream if the backend handle exposes a close hook."""
+        stream = self._stream
+        if stream is None:
+            return
+        resp = getattr(stream, "_response", None)
+        for target in (resp, stream):
+            if target is None:
+                continue
+            close_fn = getattr(target, "aclose", None) or getattr(target, "close", None)
+            if close_fn is not None:
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+                break
+
+    @classmethod
+    def _supports_range_streams(cls) -> bool:
+        """Return True when this handle implements byte-range ``_create_stream_at``."""
+        return cls._create_stream_at is not AsyncFileHandle._create_stream_at
 
     @abstractmethod
     async def _upload(self, data: Union[bytes, str]) -> None:
@@ -744,6 +775,7 @@ class AsyncFileHandle(ABC):
 
     async def reset_stream(self) -> None:
         """Reset the underlying stream to the beginning."""
+        await self._close_stream()
         self._stream = await self._create_stream()
         self._read_buffer = b"" if self._is_binary else ""
         self._read_pos = 0
@@ -754,8 +786,17 @@ class AsyncFileHandle(ABC):
         self._client = await self._client_factory()
 
         if self._is_read:
+            self._read_buffer = b"" if self._is_binary else ""
+            self._read_pos = 0
+            self._eof = False
             try:
-                self._stream = await self._create_stream()
+                if self._initial_offset > 0 and self.__class__._supports_range_streams():
+                    self._stream = await self._create_stream_at(self._initial_offset)
+                    self._read_pos = self._initial_offset
+                else:
+                    self._stream = await self._create_stream()
+                    if self._initial_offset > 0:
+                        await self.seek(self._initial_offset)
             except Exception as e:
                 if self.__class__._exception_as_filenotfound(e):
                     raise FileNotFoundError(
@@ -772,6 +813,8 @@ class AsyncFileHandle(ABC):
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Exit async context manager."""
         await self.close()
+        await self._close_stream()
+        self._stream = None
         self._client = None
 
     async def read(self, size: int = -1) -> Union[str, bytes]:
@@ -1002,8 +1045,20 @@ class AsyncFileHandle(ABC):
         if target_pos < current_pos:
             raise OSError("Backward seeking not supported for streaming reads")
 
-        # Forward seek: read and discard data
+        # Forward seek: use range reopen on large binary jumps when supported
         bytes_to_skip = target_pos - current_pos
+        if (
+            self._is_binary
+            and bytes_to_skip > self._chunk_size
+            and self.__class__._supports_range_streams()
+        ):
+            await self._close_stream()
+            self._read_buffer = b""
+            self._eof = False
+            self._stream = await self._create_stream_at(target_pos)
+            self._read_pos = target_pos
+            return target_pos
+
         while bytes_to_skip > 0 and not self._eof:
             chunk_size = min(bytes_to_skip, 8192)
             chunk = await self.read(chunk_size)
