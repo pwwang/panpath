@@ -991,3 +991,50 @@ async def test_asyncs3client_tell_seek(testdir):
         assert chunk == data.decode("utf-8")
         pos = await f.tell()
         assert pos == len(data)
+
+
+async def test_asyncs3client_open_offset_and_range_seek(testdir):
+    """Test offset= range open, 416/InvalidRange EOF, and large forward seek range reopen."""
+    client = AsyncS3Client()
+    file_path = f"{testdir}/range_payload.bin"
+    payload = b"0123456789" + (b"A" * (128 * 1024)) + b"END!"
+    await client.write_bytes(file_path, payload)
+
+    async with client.open(file_path, mode="rb", offset=5) as f:
+        assert await f.tell() == 5
+        head = await f.read(5)
+        assert head == b"56789"
+        await f.seek(len(payload) - 4)
+        assert await f.read() == b"END!"
+
+    # Offset at or past EOF returns EOF cleanly (handles InvalidRange / 416)
+    async with client.open(file_path, mode="rb", offset=len(payload)) as f:
+        assert await f.read() == b""
+
+    async with client.open(file_path, mode="rb", offset=len(payload) + 100) as f:
+        assert await f.read() == b""
+
+
+async def test_asyncs3client_list_dir_details_and_markerless_copytree(testdir):
+    """Test list_dir_details and markerless copytree on S3."""
+    client = AsyncS3Client()
+    src = f"{testdir}/markerless_src"
+    await client.write_bytes(f"{src}/alpha.txt", b"hello")
+    await client.write_bytes(f"{src}/sub/beta.bin", b"0123456789")
+
+    assert not await client.exists(src)
+    assert await client.is_dir(src)
+
+    details = await client.list_dir_details(src)
+    by_name = {entry.rstrip("/").split("/")[-1]: (is_dir, st) for entry, is_dir, st in details}
+    assert set(by_name.keys()) == {"alpha.txt", "sub"}
+    assert by_name["alpha.txt"][0] is False
+    assert by_name["alpha.txt"][1] is not None
+    assert by_name["alpha.txt"][1].st_size == 5
+    assert isinstance(by_name["alpha.txt"][1].st_mtime, float)
+    assert by_name["sub"][0] is True
+
+    dst = f"{testdir}/markerless_dst"
+    await client.copytree(src, dst)
+    assert await client.read_bytes(f"{dst}/alpha.txt") == b"hello"
+    assert await client.read_bytes(f"{dst}/sub/beta.bin") == b"0123456789"
