@@ -556,6 +556,38 @@ class AsyncGSClient(AsyncClient):
         storage = await self._get_client()
         await storage.upload(bucket_name, blob_name, b"")
 
+    async def _copy_blob_server_side(
+        self,
+        storage: Storage,
+        src: str,
+        src_bucket: str,
+        src_blob: str,
+        tgt_bucket: str,
+        tgt_blob: str,
+    ) -> None:
+        """Copy a GCS object using server-side rewriteTo, falling back only if unsupported."""
+        copy_fn = getattr(storage, "copy", None)
+        if copy_fn is not None:
+            try:
+                await copy_fn(src_bucket, src_blob, tgt_bucket, new_name=tgt_blob)
+                return
+            except Exception as e:
+                status = getattr(e, "status", None)
+                if status not in (405, 501):
+                    mapped = _map_response_error(cast("ResponseError", e), src)
+                    if mapped is not None:
+                        raise mapped from e
+                    raise
+
+        try:
+            data = await storage.download(src_bucket, src_blob)
+        except Exception as e:
+            mapped = _map_response_error(cast("ResponseError", e), src)
+            if mapped is not None:
+                raise mapped from e
+            raise
+        await storage.upload(tgt_bucket, tgt_blob, data)
+
     async def rename(self, src: str, dst: str) -> None:
         """Rename/move file.
 
@@ -567,15 +599,14 @@ class AsyncGSClient(AsyncClient):
         tgt_bucket_name, tgt_blob_name = self.__class__._parse_path(dst)
 
         storage = await self._get_client()
-
-        # Copy blob (read then write)
-        try:
-            data = await storage.download(src_bucket_name, src_blob_name)
-        except Exception as e:
-            if getattr(e, "status", None) == 404:
-                raise FileNotFoundError(f"Source not found: {src}") from e
-            raise
-        await storage.upload(tgt_bucket_name, tgt_blob_name, data)
+        await self._copy_blob_server_side(
+            storage,
+            src,
+            src_bucket_name,
+            src_blob_name,
+            tgt_bucket_name,
+            tgt_blob_name,
+        )
 
         # Delete source
         await storage.delete(src_bucket_name, src_blob_name)
@@ -681,12 +712,14 @@ class AsyncGSClient(AsyncClient):
         tgt_bucket_name, tgt_blob_name = self.__class__._parse_path(dst)
 
         storage = await self._get_client()
-
-        # Read from source
-        data = await storage.download(src_bucket_name, src_blob_name)
-
-        # Write to target
-        await storage.upload(tgt_bucket_name, tgt_blob_name, data)
+        await self._copy_blob_server_side(
+            storage,
+            src,
+            src_bucket_name,
+            src_blob_name,
+            tgt_bucket_name,
+            tgt_blob_name,
+        )
 
     async def copytree(self, src: str, dst: str, follow_symlinks: bool = True) -> None:
         """Copy directory tree to target recursively.
@@ -725,8 +758,14 @@ class AsyncGSClient(AsyncClient):
             rel_path = src_blob_name[len(src_prefix) :]
             tgt_blob_name = tgt_prefix + rel_path
             async with sem:
-                data = await storage.download(src_bucket_name, src_blob_name)
-                await storage.upload(tgt_bucket_name, tgt_blob_name, data)
+                await self._copy_blob_server_side(
+                    storage,
+                    f"{self.prefix[0]}://{src_bucket_name}/{src_blob_name}",
+                    src_bucket_name,
+                    src_blob_name,
+                    tgt_bucket_name,
+                    tgt_blob_name,
+                )
 
         if src_blob_names:
             await asyncio.gather(*(_copy_one(name) for name in src_blob_names))

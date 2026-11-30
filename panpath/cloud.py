@@ -554,7 +554,11 @@ class CloudPath(PanPath, PurePosixPath, ABC):
             # If following symlinks, read the target and copy that instead
             src_path = src_path.readlink()
 
-        with src_path.open("rb") as src_file, dst_path.open("wb") as dst_file:
+        write_kwargs: dict[str, Any] = {}
+        if isinstance(dst_path, CloudPath):
+            write_kwargs = {"chunk_size": chunk_size, "upload_interval": 0}
+
+        with src_path.open("rb") as src_file, dst_path.open("wb", **write_kwargs) as dst_file:
             while True:
                 chunk = src_file.read(chunk_size)
                 if not chunk:
@@ -942,8 +946,12 @@ class CloudPath(PanPath, PurePosixPath, ABC):
             # If following symlinks, read the target and copy that instead
             src_path = await src_path.a_readlink()
 
+        write_kwargs: dict[str, Any] = {}
+        if isinstance(dst_path, CloudPath):
+            write_kwargs = {"chunk_size": chunk_size, "upload_interval": 0}
+
         async with src_path.a_open("rb") as fsrc:
-            async with dst_path.a_open("wb") as fdst:
+            async with dst_path.a_open("wb", **write_kwargs) as fdst:
                 while True:
                     buf = await fsrc.read(chunk_size)  # Read in 1MB chunks
                     if not buf:
