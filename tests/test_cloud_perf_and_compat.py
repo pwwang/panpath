@@ -502,3 +502,236 @@ async def test_async_cross_storage_passes_chunk_size_and_zero_upload_interval(
     await CloudPath._a_copy_cross_storage(PanPath(src_file), dst, chunk_size=524288)
     assert bytes(written) == b"async cross storage payload"
     assert open_calls == [("wb", {"chunk_size": 524288, "upload_interval": 0})]
+
+
+def test_s3_copy_part_ranges_and_helpers() -> None:
+    """Pure-Python CopySourceRange slicing for <= 5 GiB and > 5 GiB objects."""
+    from panpath._s3_multipart import (
+        S3_MAX_COPY_PART_SIZE,
+        S3_MIN_PART_SIZE,
+        is_s3_not_found,
+        s3_copy_part_ranges,
+        s3_upload_wait_seconds,
+    )
+
+    gib = 1024 * 1024 * 1024
+    assert s3_copy_part_ranges(0) == []
+    assert s3_copy_part_ranges(-10) == []
+    assert s3_copy_part_ranges(S3_MIN_PART_SIZE) == [None]
+    assert s3_copy_part_ranges(S3_MAX_COPY_PART_SIZE) == [None]
+
+    for total in (5 * gib + 1, 6 * gib, 10 * gib, 10 * gib + 123):
+        ranges = s3_copy_part_ranges(total)
+        assert len(ranges) >= 2
+        expected_start = 0
+        for r in ranges:
+            assert r is not None and r.startswith("bytes=")
+            start_s, end_s = r[len("bytes=") :].split("-")
+            start, end = int(start_s), int(end_s)
+            assert start == expected_start
+            slice_size = end - start + 1
+            assert S3_MIN_PART_SIZE <= slice_size <= S3_MAX_COPY_PART_SIZE
+            expected_start = end + 1
+        assert expected_start == total
+
+    # is_s3_not_found helper
+    class _FakeErr(Exception):
+        def __init__(self, response: Any) -> None:
+            self.response = response
+
+    assert is_s3_not_found(_FakeErr({"Error": {"Code": "NoSuchKey"}})) is True
+    assert is_s3_not_found(_FakeErr({"Error": {"Code": "404"}})) is True
+    assert is_s3_not_found(_FakeErr({"ResponseMetadata": {"HTTPStatusCode": 404}})) is True
+    assert is_s3_not_found(_FakeErr({"Error": {"Code": "403"}})) is False
+    assert is_s3_not_found(RuntimeError("not a client error")) is False
+
+    # s3_upload_wait_seconds helper
+    assert s3_upload_wait_seconds(0, 1.0) == 0.0
+    assert s3_upload_wait_seconds(1.0, None) == 0.0
+    assert s3_upload_wait_seconds(1.0, 0.0) == 0.0
+
+
+def test_s3_sync_append_over_5gib_copy_ranges_and_error_guards() -> None:
+    """S3SyncFileHandle passes CopySourceRange slices for > 5 GiB objects and guards errors."""
+    from botocore.exceptions import ClientError
+    from panpath._s3_multipart import S3_MIN_PART_SIZE
+    from panpath.s3_client import S3SyncFileHandle
+
+    gib = 1024 * 1024 * 1024
+    total_size = 5 * gib + 1
+
+    mock_client = MagicMock()
+    mock_client.head_object.return_value = {"ContentLength": total_size}
+    mock_client.create_multipart_upload.return_value = {"UploadId": "u-5gib"}
+    mock_client.upload_part_copy.side_effect = [
+        {"CopyPartResult": {"ETag": f'"copy-{i}"'}} for i in range(1, 3)
+    ]
+    mock_client.upload_part.return_value = {"ETag": '"tail-3"'}
+
+    with S3SyncFileHandle(
+        client=mock_client, bucket="b", blob="big.bin", prefix="s3", mode="ab", upload_interval=0
+    ) as f:
+        f.write(b"tail")
+
+    assert mock_client.get_object.call_count == 0
+    copy_calls = mock_client.upload_part_copy.call_args_list
+    assert len(copy_calls) == 2
+    assert copy_calls[0].kwargs["PartNumber"] == 1
+    assert copy_calls[0].kwargs["CopySourceRange"] == f"bytes=0-{gib - 1}"
+    assert copy_calls[1].kwargs["PartNumber"] == 2
+    assert copy_calls[1].kwargs["CopySourceRange"] == f"bytes={gib}-{total_size - 1}"
+    mock_client.upload_part.assert_called_once_with(
+        Bucket="b", Key="big.bin", PartNumber=3, UploadId="u-5gib", Body=b"tail"
+    )
+    mock_client.complete_multipart_upload.assert_called_once_with(
+        Bucket="b",
+        Key="big.bin",
+        UploadId="u-5gib",
+        MultipartUpload={
+            "Parts": [
+                {"PartNumber": 1, "ETag": '"copy-1"'},
+                {"PartNumber": 2, "ETag": '"copy-2"'},
+                {"PartNumber": 3, "ETag": '"tail-3"'},
+            ]
+        },
+    )
+
+    # Non-404 ClientError on head_object propagates in _init_append and empty-append close
+    forbidden = ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadObject")
+    err_client = MagicMock()
+    err_client.head_object.side_effect = forbidden
+    with pytest.raises(ClientError):
+        with S3SyncFileHandle(
+            client=err_client, bucket="b", blob="k", prefix="s3", mode="ab", upload_interval=0
+        ) as f:
+            f.write(b"x")
+    with pytest.raises(ClientError):
+        with S3SyncFileHandle(
+            client=err_client, bucket="b", blob="k", prefix="s3", mode="ab", upload_interval=0
+        ):
+            pass
+
+    # Catching an upload_part error inside `with` must not publish partial object on close()
+    abort_client = MagicMock()
+    abort_client.create_multipart_upload.return_value = {"UploadId": "u-abort"}
+    abort_client.upload_part.side_effect = RuntimeError("part boom")
+    with S3SyncFileHandle(
+        client=abort_client,
+        bucket="b",
+        blob="k",
+        prefix="s3",
+        mode="wb",
+        chunk_size=S3_MIN_PART_SIZE,
+        upload_interval=0,
+    ) as f:
+        with pytest.raises(RuntimeError, match="part boom"):
+            f.write(b"Z" * S3_MIN_PART_SIZE)
+    assert abort_client.abort_multipart_upload.call_count == 1
+    assert abort_client.put_object.call_count == 0
+    assert abort_client.complete_multipart_upload.call_count == 0
+
+
+async def test_s3_async_append_over_5gib_copy_ranges_and_error_guards() -> None:
+    """S3AsyncFileHandle passes CopySourceRange slices for > 5 GiB objects and guards errors."""
+    from botocore.exceptions import ClientError
+    from panpath._s3_multipart import S3_MIN_PART_SIZE
+    from panpath.s3_async_client import S3AsyncFileHandle
+
+    gib = 1024 * 1024 * 1024
+    total_size = 5 * gib + 1
+
+    mock_client = AsyncMock()
+    mock_client.head_object.return_value = {"ContentLength": total_size}
+    mock_client.create_multipart_upload.return_value = {"UploadId": "u-5gib-async"}
+    mock_client.upload_part_copy.side_effect = [
+        {"CopyPartResult": {"ETag": f'"copy-{i}"'}} for i in range(1, 3)
+    ]
+    mock_client.upload_part.return_value = {"ETag": '"tail-3"'}
+
+    async def factory() -> Any:
+        return mock_client
+
+    async with S3AsyncFileHandle(
+        client_factory=factory,
+        bucket="b",
+        blob="big.bin",
+        prefix="s3",
+        mode="ab",
+        upload_interval=0,
+    ) as f:
+        await f.write(b"tail")
+
+    assert mock_client.get_object.call_count == 0
+    copy_calls = mock_client.upload_part_copy.call_args_list
+    assert len(copy_calls) == 2
+    assert copy_calls[0].kwargs["PartNumber"] == 1
+    assert copy_calls[0].kwargs["CopySourceRange"] == f"bytes=0-{gib - 1}"
+    assert copy_calls[1].kwargs["PartNumber"] == 2
+    assert copy_calls[1].kwargs["CopySourceRange"] == f"bytes={gib}-{total_size - 1}"
+    mock_client.upload_part.assert_called_once_with(
+        Bucket="b", Key="big.bin", PartNumber=3, UploadId="u-5gib-async", Body=b"tail"
+    )
+    mock_client.complete_multipart_upload.assert_called_once_with(
+        Bucket="b",
+        Key="big.bin",
+        UploadId="u-5gib-async",
+        MultipartUpload={
+            "Parts": [
+                {"PartNumber": 1, "ETag": '"copy-1"'},
+                {"PartNumber": 2, "ETag": '"copy-2"'},
+                {"PartNumber": 3, "ETag": '"tail-3"'},
+            ]
+        },
+    )
+
+    # Non-404 ClientError on head_object propagates in _init_append and empty-append close
+    forbidden = ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadObject")
+    err_client = AsyncMock()
+    err_client.head_object.side_effect = forbidden
+
+    async def err_factory() -> Any:
+        return err_client
+
+    with pytest.raises(ClientError):
+        async with S3AsyncFileHandle(
+            client_factory=err_factory,
+            bucket="b",
+            blob="k",
+            prefix="s3",
+            mode="ab",
+            upload_interval=0,
+        ) as f:
+            await f.write(b"x")
+    with pytest.raises(ClientError):
+        async with S3AsyncFileHandle(
+            client_factory=err_factory,
+            bucket="b",
+            blob="k",
+            prefix="s3",
+            mode="ab",
+            upload_interval=0,
+        ):
+            pass
+
+    # Catching an upload_part error inside `async with` must not publish partial object on close()
+    abort_client = AsyncMock()
+    abort_client.create_multipart_upload.return_value = {"UploadId": "u-abort-async"}
+    abort_client.upload_part.side_effect = RuntimeError("part boom")
+
+    async def abort_factory() -> Any:
+        return abort_client
+
+    async with S3AsyncFileHandle(
+        client_factory=abort_factory,
+        bucket="b",
+        blob="k",
+        prefix="s3",
+        mode="wb",
+        chunk_size=S3_MIN_PART_SIZE,
+        upload_interval=0,
+    ) as f:
+        with pytest.raises(RuntimeError, match="part boom"):
+            await f.write(b"Z" * S3_MIN_PART_SIZE)
+    assert abort_client.abort_multipart_upload.call_count == 1
+    assert abort_client.put_object.call_count == 0
+    assert abort_client.complete_multipart_upload.call_count == 0
