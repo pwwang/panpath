@@ -198,6 +198,10 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         """Check if path is a file."""
         return self.client.is_file(str(self))
 
+    def path_info(self) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for this path."""
+        return self.client.path_info(str(self))
+
     def stat(self, *, follow_symlinks: bool = True) -> Any:
         """Get file stats."""
         if follow_symlinks and self.is_symlink():
@@ -653,6 +657,10 @@ class CloudPath(PanPath, PurePosixPath, ABC):
     async def a_is_file(self) -> bool:
         """Check if path is a file."""
         return await self.async_client.is_file(str(self))
+
+    async def a_path_info(self) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for this path."""
+        return await self.async_client.path_info(str(self))
 
     async def a_stat(self, follow_symlinks: bool = True) -> Any:
         """Get file stats."""

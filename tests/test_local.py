@@ -108,6 +108,30 @@ class TestLocalPath:
         stat_result = await path.a_stat()
         assert stat_result.st_size == len("stat_content")
 
+    def test_path_info(self, tmp_path):
+        """path_info reports (exists, is_dir) for files, dirs and missing paths."""
+        file_path = LocalPath(tmp_path / "probe.txt")
+        file_path.write_text("data")
+        dir_path = LocalPath(tmp_path / "probe_dir")
+        dir_path.mkdir()
+        missing = LocalPath(tmp_path / "probe_missing")
+
+        assert file_path.path_info() == (True, False)
+        assert dir_path.path_info() == (True, True)
+        assert missing.path_info() == (False, False)
+
+    async def test_async_path_info(self, tmp_path):
+        """a_path_info matches path_info for files, dirs and missing paths."""
+        file_path = LocalPath(tmp_path / "async_probe.txt")
+        await file_path.a_write_text("data")
+        dir_path = LocalPath(tmp_path / "async_probe_dir")
+        await dir_path.a_mkdir()
+        missing = LocalPath(tmp_path / "async_probe_missing")
+
+        assert await file_path.a_path_info() == (True, False)
+        assert await dir_path.a_path_info() == (True, True)
+        assert await missing.a_path_info() == (False, False)
+
     async def test_async_iterdir(self, tmp_path):
         """Test async iterdir method."""
         dir_path = LocalPath(tmp_path / "async_dir")

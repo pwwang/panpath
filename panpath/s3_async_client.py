@@ -7,8 +7,9 @@ import os
 import re
 import time
 import weakref
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
+from panpath._path_probe import classify_listed_names
 from panpath._s3_multipart import (
     S3_MAX_UPLOAD_PART_SIZE,
     S3_MIN_PART_SIZE,
@@ -265,6 +266,25 @@ class AsyncS3Client(AsyncClient):
             return True
         except ClientError:
             return False
+
+    async def path_info(self, path: str) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for an S3 path from one listing request."""
+        bucket, blob_key = self.__class__._parse_path(path)
+        key = blob_key.rstrip("/")
+        if not key:
+            return (True, True) if await self.exists(path) else (False, False)
+
+        client = await self._get_client()
+        try:
+            response = await client.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=3)
+        except ClientError as e:
+            if is_s3_not_found(e):
+                return False, False
+            raise  # pragma: no cover
+        return classify_listed_names(
+            (obj["Key"] for obj in response.get("Contents", [])),
+            key,
+        )
 
     async def stat(self, path: str) -> os.stat_result:
         """Get S3 object metadata."""

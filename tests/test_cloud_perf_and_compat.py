@@ -17,7 +17,10 @@ from panpath.gs_async_client import AsyncGSClient, HAS_GCLOUD_AIO
 from panpath.gs_client import GSClient, HAS_GCS
 from panpath.azure_async_client import AsyncAzureBlobClient, HAS_AZURE_AIO
 from panpath.azure_client import AzureBlobClient, HAS_AZURE
+from panpath.s3_async_client import AsyncS3Client
 from types import SimpleNamespace
+
+from .conftest import S3_BUCKET
 
 
 class _FakeResponseError(Exception):
@@ -735,3 +738,50 @@ async def test_s3_async_append_over_5gib_copy_ranges_and_error_guards() -> None:
     assert abort_client.abort_multipart_upload.call_count == 1
     assert abort_client.put_object.call_count == 0
     assert abort_client.complete_multipart_upload.call_count == 0
+
+
+async def test_path_info_issues_one_listing_and_no_point_probes() -> None:
+    """path_info answers from one capped listing, with no per-path metadata/HEAD probes."""
+    _skip_if_no_gcs_async()
+    storage = _FakeStorage({"mdir/child.txt": ("2026-01-02T03:04:05Z", b"x")})
+    gs_client = _MockGSAsyncClient(storage)
+
+    with (
+        patch.object(storage, "list_objects", wraps=storage.list_objects) as gs_list,
+        patch.object(storage, "download_metadata", wraps=storage.download_metadata) as gs_meta,
+    ):
+        assert await gs_client.path_info("gs://bkt/missing") == (False, False)
+        assert gs_list.call_count == 1
+        assert gs_list.call_args.kwargs["params"] == {"prefix": "missing", "maxResults": 3}
+        assert gs_meta.call_count == 0
+
+        gs_list.reset_mock()
+        assert await gs_client.path_info("gs://bkt/mdir") == (True, True)
+        assert gs_list.call_count == 1
+        assert gs_list.call_args.kwargs["params"] == {"prefix": "mdir", "maxResults": 3}
+        assert gs_meta.call_count == 0
+
+    s3_client = AsyncS3Client()
+    raw = await s3_client._get_client()
+    prefix = f"panpath-probe-{os.getpid()}"
+    await s3_client.write_bytes(f"s3://{S3_BUCKET}/{prefix}/child.txt", b"x")
+    try:
+        with (
+            patch.object(raw, "list_objects_v2", wraps=raw.list_objects_v2) as s3_list,
+            patch.object(raw, "head_object", wraps=raw.head_object) as s3_head,
+        ):
+            assert await s3_client.path_info(
+                f"s3://{S3_BUCKET}/{prefix}-missing"
+            ) == (False, False)
+            assert s3_list.call_count == 1
+            assert s3_list.call_args.kwargs["MaxKeys"] == 3
+            assert s3_head.call_count == 0
+
+            s3_list.reset_mock()
+            assert await s3_client.path_info(f"s3://{S3_BUCKET}/{prefix}") == (True, True)
+            assert s3_list.call_count == 1
+            assert s3_list.call_args.kwargs["MaxKeys"] == 3
+            assert s3_head.call_count == 0
+    finally:
+        await s3_client.delete(f"s3://{S3_BUCKET}/{prefix}/child.txt")
+        await s3_client.close()

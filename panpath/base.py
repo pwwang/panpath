@@ -4,7 +4,7 @@ import os
 import re
 import sys
 from pathlib import Path as PathlibPath, PurePosixPath
-from typing import TYPE_CHECKING, Any, AsyncGenerator, List, Union
+from typing import TYPE_CHECKING, Any, AsyncGenerator, List, Tuple, Union
 
 from panpath.registry import get_path_class
 
@@ -216,6 +216,22 @@ class PanPath(PathlibPath):
 
         Returns:
             True if the path is a file, False otherwise.
+        """
+        raise NotImplementedError
+
+    async def a_path_info(self) -> Tuple[bool, bool]:
+        """Asynchronously return ``(exists, is_dir)`` for this path.
+
+        Returns:
+            Tuple of (exists, is_dir).
+        """
+        raise NotImplementedError
+
+    def path_info(self) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for this path.
+
+        Returns:
+            Tuple of (exists, is_dir).
         """
         raise NotImplementedError
 

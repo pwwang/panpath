@@ -771,6 +771,49 @@ async def test_asyncs3client_is_dir_file(testdir):
     assert not await client.is_dir(f"{testdir}/nonexistent")
 
 
+async def test_asyncs3client_path_info(testdir):
+    """path_info answers from one listing and agrees with exists()/is_dir()."""
+    client = AsyncS3Client()
+
+    file_path = f"{testdir}/probe_file.txt"
+    await client.write_text(file_path, "data", encoding="utf-8")
+
+    marker_dir = f"{testdir}/probe_marker_dir"
+    await client.mkdir(marker_dir, exist_ok=True)
+
+    markerless_dir = f"{testdir}/probe_markerless"
+    await client.write_text(f"{markerless_dir}/child.txt", "data", encoding="utf-8")
+
+    both = f"{testdir}/probe_both"
+    await client.write_text(both, "data", encoding="utf-8")
+    await client.write_text(f"{both}/child.txt", "data", encoding="utf-8")
+
+    missing = f"{testdir}/probe_missing"
+    root = f"s3://{S3_BUCKET}"
+
+    for path in (file_path, marker_dir, missing, root, both):
+        assert await client.path_info(path) == (
+            await client.exists(path),
+            await client.is_dir(path),
+        )
+
+    # A markerless directory has no object for exists() to find; its children
+    # are exactly what path_info's single listing sees, so it reports a dir.
+    assert await client.path_info(markerless_dir) == (True, True)
+    assert (await client.exists(markerless_dir), await client.is_dir(markerless_dir)) == (
+        False,
+        True,
+    )
+
+    # A missing bucket is a not-found answer on moto; live AWS reports
+    # AccessDenied for listing a bucket the caller does not own.
+    try:
+        missing_bucket = await client.path_info("s3://nonexistent-bucket-12345/probe")
+    except ClientError:
+        missing_bucket = (False, False)
+    assert missing_bucket == (False, False)
+
+
 async def test_asyncs3client_stat(testdir):
     """Test stat method of AsyncS3Client."""
     client = AsyncS3Client()
