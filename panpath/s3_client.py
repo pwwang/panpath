@@ -2,8 +2,17 @@
 
 import os
 import re
-from typing import TYPE_CHECKING, Any, Iterator, Optional, Union
+import time
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Union
 
+from panpath._s3_multipart import (
+    S3_MAX_UPLOAD_PART_SIZE,
+    S3_MIN_PART_SIZE,
+    is_s3_not_found,
+    s3_copy_part_ranges,
+    s3_upload_wait_seconds,
+    warn_if_upload_threshold,
+)
 from panpath.clients import SyncClient, SyncFileHandle
 from panpath.exceptions import MissingDependencyError
 
@@ -685,8 +694,17 @@ class S3Client(SyncClient):
 class S3SyncFileHandle(SyncFileHandle):
     """Sync file handle for S3 with chunked streaming support.
 
-    Uses boto3's streaming API for efficient reading of large files.
+    Uses boto3's streaming API for reads and S3 Multipart Upload (plus
+    server-side ``upload_part_copy`` for large appends) for writes.
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._part_buffer: bytearray = bytearray()
+        self._multipart_upload_id: Optional[str] = None
+        self._multipart_parts: List[Dict[str, Any]] = []
+        self._append_initialized: bool = False
+        self._aborted: bool = False
 
     def _create_stream(self):  # type: ignore[no-untyped-def]
         """Create the underlying stream."""
@@ -700,48 +718,209 @@ class S3SyncFileHandle(SyncFileHandle):
             return error_code in ("NoSuchKey", "NoSuchBucket", "404")
         return False  # pragma: no cover
 
+    def _throttle_upload(self) -> None:
+        """Respect ``upload_interval`` before an actual S3 upload API call."""
+        wait = s3_upload_wait_seconds(self._upload_interval, self._last_upload_time)
+        if wait > 0:
+            time.sleep(wait)
+
+    def _record_upload(self) -> None:
+        """Record an actual S3 upload API call and emit threshold warning."""
+        self._last_upload_time = time.time()
+        self._upload_count += 1
+        warn_if_upload_threshold(self._upload_count, self._upload_warning_threshold)
+
+    def _put_object(self, body: bytes) -> None:
+        """Upload a single (< 5 MiB or empty) object via ``put_object``."""
+        self._throttle_upload()
+        self._client.put_object(Bucket=self._bucket, Key=self._blob, Body=body)
+        self._record_upload()
+
+    def _ensure_multipart_started(self) -> str:
+        """Lazily create an S3 multipart upload and return its UploadId."""
+        if self._multipart_upload_id is None:
+            resp = self._client.create_multipart_upload(
+                Bucket=self._bucket,
+                Key=self._blob,
+            )
+            self._multipart_upload_id = str(resp["UploadId"])
+        return self._multipart_upload_id
+
+    def _upload_part(self, part_data: bytes) -> None:
+        """Upload one part to the active multipart upload."""
+        upload_id = self._ensure_multipart_started()
+        part_number = len(self._multipart_parts) + 1
+        self._throttle_upload()
+        resp = self._client.upload_part(
+            Bucket=self._bucket,
+            Key=self._blob,
+            PartNumber=part_number,
+            UploadId=upload_id,
+            Body=part_data,
+        )
+        self._multipart_parts.append({"PartNumber": part_number, "ETag": resp["ETag"]})
+        self._record_upload()
+
+    def _abort_multipart(self) -> None:
+        """Best-effort abort of any active multipart upload, suppressing cleanup errors."""
+        upload_id = self._multipart_upload_id
+        self._multipart_upload_id = None
+        self._multipart_parts.clear()
+        self._part_buffer.clear()
+        self._aborted = True
+        if upload_id is not None and self._client is not None:
+            try:
+                self._client.abort_multipart_upload(
+                    Bucket=self._bucket,
+                    Key=self._blob,
+                    UploadId=upload_id,
+                )
+            except Exception:
+                pass
+
+    def _init_append(self) -> None:
+        """Inspect existing object once for append mode without O(N^2) rewrites."""
+        try:
+            head = self._client.head_object(Bucket=self._bucket, Key=self._blob)
+        except ClientError as e:
+            if is_s3_not_found(e):
+                self._append_initialized = True
+                return
+            raise
+
+        content_length = int(head.get("ContentLength", 0))
+        if content_length == 0:
+            self._append_initialized = True
+            return
+
+        if content_length < S3_MIN_PART_SIZE:
+            response = self._client.get_object(Bucket=self._bucket, Key=self._blob)
+            existing_data = response["Body"].read()
+            self._part_buffer.extend(existing_data)
+            self._append_initialized = True
+            return
+
+        # Existing object >= 5 MiB: copy server-side via upload_part_copy (zero get_object)
+        try:
+            upload_id = self._ensure_multipart_started()
+            for copy_range in s3_copy_part_ranges(content_length):
+                part_number = len(self._multipart_parts) + 1
+                kwargs: Dict[str, Any] = {
+                    "Bucket": self._bucket,
+                    "Key": self._blob,
+                    "PartNumber": part_number,
+                    "UploadId": upload_id,
+                    "CopySource": {"Bucket": self._bucket, "Key": self._blob},
+                }
+                if copy_range is not None:
+                    kwargs["CopySourceRange"] = copy_range
+                self._throttle_upload()
+                resp = self._client.upload_part_copy(**kwargs)
+                self._multipart_parts.append(
+                    {
+                        "PartNumber": part_number,
+                        "ETag": resp["CopyPartResult"]["ETag"],
+                    }
+                )
+                self._record_upload()
+        except Exception:
+            self._abort_multipart()
+            raise
+        self._append_initialized = True
+
     def _upload(self, data: Union[str, bytes]) -> None:
-        """Upload data to S3 using append semantics.
-
-        This method appends data using multipart upload.
-        For 'w' mode on first write, it overwrites. Subsequently it appends.
-        For 'a' mode, it always appends.
-
-        Args:
-            data: Data to upload
-                (will be appended to existing content after first write)
-        """
+        """Stage written bytes and stream >= 5 MiB parts via S3 multipart upload."""
         if isinstance(data, str):
             data = data.encode(self._encoding)
-
-        # For 'w' mode on first write, overwrite existing content
-        if self._first_write and not self._is_append:
-            self._first_write = False
-            # Simple overwrite
-            self._client.put_object(Bucket=self._bucket, Key=self._blob, Body=data)
+        if not data:
             return
 
         self._first_write = False
+        if self._is_append and not self._append_initialized:
+            self._init_append()
 
-        # For subsequent writes or append mode, use read-modify-write
-        # Check if object exists
+        self._part_buffer.extend(data)
         try:
-            self._client.head_object(Bucket=self._bucket, Key=self._blob)
-            object_exists = True
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
-                object_exists = False
-            else:  # pragma: no cover
-                raise
+            while len(self._part_buffer) >= S3_MIN_PART_SIZE:
+                part_size = min(len(self._part_buffer), S3_MAX_UPLOAD_PART_SIZE)
+                part_data = bytes(self._part_buffer[:part_size])
+                self._upload_part(part_data)
+                del self._part_buffer[:part_size]
+        except Exception:
+            self._abort_multipart()
+            raise
 
-        if not object_exists:
-            # Simple upload for new objects
-            self._client.put_object(Bucket=self._bucket, Key=self._blob, Body=data)
+    def flush(self) -> None:
+        """Flush write buffer into staging buffer, uploading parts once >= 5 MiB."""
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if not self._is_write or not self._write_buffer:
+            return
+
+        if self._is_binary:
+            data: Union[bytes, str] = bytes(self._write_buffer)  # type: ignore[arg-type]
         else:
-            # For existing objects, download, concatenate, and re-upload
-            response = self._client.get_object(Bucket=self._bucket, Key=self._blob)
-            existing_data = response["Body"].read()
-            combined_data = existing_data + data
-            self._client.put_object(
-                Bucket=self._bucket, Key=self._blob, Body=combined_data
+            data = "".join(self._write_buffer)  # type: ignore[arg-type]
+        self._write_buffer = bytearray() if self._is_binary else []
+        self._upload(data)
+
+    def _finalize_write(self) -> None:
+        """Complete active multipart upload or write staged < 5 MiB object."""
+        if self._aborted:
+            return
+
+        if self._multipart_upload_id is not None:
+            if self._part_buffer:
+                self._upload_part(bytes(self._part_buffer))
+                self._part_buffer.clear()
+            self._client.complete_multipart_upload(
+                Bucket=self._bucket,
+                Key=self._blob,
+                UploadId=self._multipart_upload_id,
+                MultipartUpload={"Parts": list(self._multipart_parts)},
             )
+            self._multipart_upload_id = None
+            self._multipart_parts.clear()
+            return
+
+        if self._is_append and not self._append_initialized:
+            # No bytes were ever written in append mode: create empty object only if missing.
+            try:
+                self._client.head_object(Bucket=self._bucket, Key=self._blob)
+                return
+            except ClientError as e:
+                if not is_s3_not_found(e):
+                    raise
+
+        self._put_object(bytes(self._part_buffer))
+        self._part_buffer.clear()
+        self._first_write = False
+
+    def close(self) -> None:
+        """Close the file and finalize any pending S3 upload."""
+        if self._closed:
+            return
+        try:
+            if self._is_write and self._client is not None:
+                self.flush()
+                self._finalize_write()
+        except Exception:
+            self._abort_multipart()
+            raise
+        finally:
+            self._write_buffer = bytearray() if self._is_binary else []
+            self._part_buffer.clear()
+            self._closed = True
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Exit context manager, aborting in-progress writes on error."""
+        if exc_type is not None and self._is_write:
+            try:
+                self._abort_multipart()
+            finally:
+                self._write_buffer = bytearray() if self._is_binary else []
+                self._part_buffer.clear()
+                self._closed = True
+                self._client = None
+            return
+        super().__exit__(exc_type, exc_val, exc_tb)

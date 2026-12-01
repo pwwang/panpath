@@ -1038,3 +1038,349 @@ async def test_asyncs3client_list_dir_details_and_markerless_copytree(testdir):
     await client.copytree(src, dst)
     assert await client.read_bytes(f"{dst}/alpha.txt") == b"hello"
     assert await client.read_bytes(f"{dst}/sub/beta.bin") == b"0123456789"
+
+
+def _spy_async_s3_client(raw_client):
+    """Wrap aioboto3 S3 client methods to record call counts while forwarding to moto."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    ops = (
+        "put_object",
+        "get_object",
+        "head_object",
+        "create_multipart_upload",
+        "upload_part",
+        "upload_part_copy",
+        "complete_multipart_upload",
+        "abort_multipart_upload",
+    )
+    stack = ExitStack()
+    mocks = {}
+    for op in ops:
+        mocks[op] = stack.enter_context(patch.object(raw_client, op, wraps=getattr(raw_client, op)))
+    return stack, mocks
+
+
+async def test_asyncs3client_multipart_small_write_single_put(testdir):
+    """Writes < 5 MiB across multiple flushes stage in RAM and call put_object once."""
+    import time
+
+    client = AsyncS3Client()
+    file_path = f"{testdir}/small_stream.bin"
+    one_mib = 1024 * 1024
+    chunks = [bytes([i]) * one_mib for i in range(3)]
+
+    raw = await client._get_client()
+    stack, mocks = _spy_async_s3_client(raw)
+    t0 = time.monotonic()
+    with stack:
+        # Default upload_interval=1.0 must NOT sleep on RAM staging flushes
+        async with client.open(file_path, mode="wb", chunk_size=one_mib) as f:
+            for chunk in chunks:
+                await f.write(chunk)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.5
+    assert mocks["put_object"].call_count == 1
+    assert mocks["get_object"].call_count == 0
+    assert mocks["head_object"].call_count == 0
+    assert mocks["create_multipart_upload"].call_count == 0
+    assert mocks["upload_part"].call_count == 0
+    assert mocks["complete_multipart_upload"].call_count == 0
+    assert await client.read_bytes(file_path) == b"".join(chunks)
+
+
+async def test_asyncs3client_multipart_large_stream_and_exact_multiple(testdir):
+    """Writes >= 5 MiB stream via multipart upload with O(N / 5 MiB) RPCs and 0 get_object."""
+    client = AsyncS3Client()
+    raw = await client._get_client()
+    one_mib = 1024 * 1024
+
+    # 12 MiB with 1 MiB chunks -> 3 parts (5 + 5 + 2 MiB)
+    file_path = f"{testdir}/large_12m.bin"
+    chunks = [bytes([i + 1]) * one_mib for i in range(12)]
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(file_path, mode="wb", chunk_size=one_mib, upload_interval=0) as f:
+            for chunk in chunks:
+                await f.write(chunk)
+
+    assert mocks["put_object"].call_count == 0
+    assert mocks["get_object"].call_count == 0
+    assert mocks["create_multipart_upload"].call_count == 1
+    assert mocks["upload_part"].call_count == 3
+    assert mocks["complete_multipart_upload"].call_count == 1
+    assert await client.read_bytes(file_path) == b"".join(chunks)
+
+    # Exact 10 MiB multiple of 5 MiB -> 2 parts, no empty trailing upload_part
+    exact_path = f"{testdir}/exact_10m.bin"
+    exact_chunks = [bytes([i + 20]) * one_mib for i in range(10)]
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(exact_path, mode="wb", chunk_size=one_mib, upload_interval=0) as f:
+            for chunk in exact_chunks:
+                await f.write(chunk)
+
+    assert mocks["put_object"].call_count == 0
+    assert mocks["get_object"].call_count == 0
+    assert mocks["create_multipart_upload"].call_count == 1
+    assert mocks["upload_part"].call_count == 2
+    assert mocks["complete_multipart_upload"].call_count == 1
+    assert await client.read_bytes(exact_path) == b"".join(exact_chunks)
+
+
+async def test_asyncs3client_multipart_text_utf8_across_boundary(testdir):
+    """Text mode 'w' and 'a' preserve multi-byte UTF-8 characters spanning the 5 MiB boundary."""
+    client = AsyncS3Client()
+    file_path = f"{testdir}/utf8_boundary.txt"
+    five_mib = 5 * 1024 * 1024
+
+    prefix = "a" * (five_mib - 2)
+    boundary = "😀é中"
+    suffix = "z" * 1024
+    initial_text = prefix + boundary + suffix
+
+    async with client.open(
+        file_path, mode="w", encoding="utf-8", chunk_size=1, upload_interval=0
+    ) as f:
+        await f.write(prefix)
+        await f.write(boundary)
+        await f.write(suffix)
+
+    assert await client.read_text(file_path, encoding="utf-8") == initial_text
+
+    appended = "\n日本語🚀end"
+    async with client.open(file_path, mode="a", encoding="utf-8", upload_interval=0) as f:
+        await f.write(appended)
+
+    assert await client.read_text(file_path, encoding="utf-8") == initial_text + appended
+
+
+async def test_asyncs3client_empty_files_and_empty_flush(testdir):
+    """Verify empty file creation, empty append no-op, empty flush before write, and idempotency."""
+    client = AsyncS3Client()
+    raw = await client._get_client()
+
+    # Empty 'wb' (no writes)
+    empty_wb = f"{testdir}/empty_wb.bin"
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(empty_wb, mode="wb"):
+            pass
+    assert mocks["put_object"].call_count == 1
+    assert mocks["create_multipart_upload"].call_count == 0
+    assert await client.read_bytes(empty_wb) == b""
+
+    # Empty 'wb' with explicit flush() only
+    empty_wb_flush = f"{testdir}/empty_wb_flush.bin"
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(empty_wb_flush, mode="wb") as f:
+            await f.flush()
+    assert mocks["put_object"].call_count == 1
+    assert await client.read_bytes(empty_wb_flush) == b""
+
+    # Empty 'ab' on nonexistent -> creates empty object
+    empty_ab_new = f"{testdir}/empty_ab_new.bin"
+    async with client.open(empty_ab_new, mode="ab"):
+        pass
+    assert await client.read_bytes(empty_ab_new) == b""
+
+    # Empty 'ab' on existing -> does not rewrite or download
+    existing = f"{testdir}/existing_keep.bin"
+    await client.write_bytes(existing, b"original")
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(existing, mode="ab"):
+            pass
+    assert mocks["get_object"].call_count == 0
+    assert mocks["put_object"].call_count == 0
+    assert await client.read_bytes(existing) == b"original"
+
+    # Text 'a' writing only empty string on existing -> does not rewrite or download
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(existing, mode="a") as f:
+            await f.write("")
+    assert mocks["get_object"].call_count == 0
+    assert mocks["put_object"].call_count == 0
+    assert await client.read_bytes(existing) == b"original"
+
+    # Empty flush() followed by write() in 'ab' preserves existing object
+    async with client.open(existing, mode="ab") as f:
+        await f.flush()
+        await f.write(b"")
+        await f.write(b"_tail")
+    assert await client.read_bytes(existing) == b"original_tail"
+
+    # Read handle flush is no-op; closed handle flush raises; double close is idempotent
+    async with client.open(existing, mode="rb") as f:
+        await f.flush()
+        await f.close()
+        await f.close()
+        with pytest.raises(ValueError):
+            await f.flush()
+
+
+async def test_asyncs3client_append_small_upgrade_and_server_side_copy(testdir):
+    """Test append for 0-byte, < 5 MiB (+small / +6 MiB upgrade), and >= 5 MiB server-side copy."""
+    client = AsyncS3Client()
+    raw = await client._get_client()
+    one_mib = 1024 * 1024
+
+    # 1. Existing 0-byte object -> 0 get_object
+    zero_path = f"{testdir}/append_zero.bin"
+    await client.write_bytes(zero_path, b"")
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(zero_path, mode="ab", upload_interval=0) as f:
+            await f.write(b"abc")
+    assert mocks["get_object"].call_count == 0
+    assert mocks["put_object"].call_count == 1
+    assert await client.read_bytes(zero_path) == b"abc"
+
+    # 2. Existing < 5 MiB + small tail -> 1 get_object, 1 put_object, 0 multipart
+    small_path = f"{testdir}/append_small.bin"
+    await client.write_bytes(small_path, b"head-")
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(small_path, mode="ab", upload_interval=0) as f:
+            await f.write(b"tail")
+    assert mocks["get_object"].call_count == 1
+    assert mocks["put_object"].call_count == 1
+    assert mocks["create_multipart_upload"].call_count == 0
+    assert await client.read_bytes(small_path) == b"head-tail"
+
+    # 3. Existing < 5 MiB + 6 MiB append -> 1 get_object, upgrades cleanly to multipart
+    upgrade_path = f"{testdir}/append_upgrade.bin"
+    seed = b"SEED" * 256
+    await client.write_bytes(upgrade_path, seed)
+    appended = b"X" * (6 * one_mib)
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(upgrade_path, mode="ab", chunk_size=one_mib, upload_interval=0) as f:
+            for i in range(6):
+                await f.write(appended[i * one_mib : (i + 1) * one_mib])
+    assert mocks["get_object"].call_count == 1
+    assert mocks["put_object"].call_count == 0
+    assert mocks["create_multipart_upload"].call_count == 1
+    assert mocks["complete_multipart_upload"].call_count == 1
+    assert await client.read_bytes(upgrade_path) == seed + appended
+
+    # 4. Existing >= 5 MiB + 4-byte tail -> 0 get_object, server-side upload_part_copy!
+    large_path = f"{testdir}/append_large.bin"
+    existing_large = b"L" * (5 * one_mib + 123)
+    await client.write_bytes(large_path, existing_large)
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        async with client.open(large_path, mode="ab", upload_interval=0) as f:
+            await f.write(b"tail")
+    assert mocks["get_object"].call_count == 0
+    assert mocks["put_object"].call_count == 0
+    assert mocks["upload_part_copy"].call_count == 1
+    assert mocks["upload_part"].call_count == 1
+    assert mocks["complete_multipart_upload"].call_count == 1
+    assert await client.read_bytes(large_path) == existing_large + b"tail"
+
+
+async def test_asyncs3client_multipart_abort_on_errors_and_context_exception(testdir):
+    """Multipart uploads are aborted on user exceptions and S3 API errors."""
+    from unittest.mock import AsyncMock, patch
+
+    client = AsyncS3Client()
+    raw = await client._get_client()
+    one_mib = 1024 * 1024
+
+    async def _active_uploads_for(path: str):
+        bucket, key = AsyncS3Client._parse_path(path)
+        uploads = (await raw.list_multipart_uploads(Bucket=bucket)).get("Uploads", [])
+        return [u for u in uploads if u["Key"] == key]
+
+    # 1. User exception inside `async with` after multipart upload started
+    ctx_err_path = f"{testdir}/abort_ctx.bin"
+    stack, mocks = _spy_async_s3_client(raw)
+    with stack:
+        with pytest.raises(RuntimeError, match="user boom"):
+            async with client.open(
+                ctx_err_path, mode="wb", chunk_size=one_mib, upload_interval=0
+            ) as f:
+                await f.write(b"A" * (6 * one_mib))
+                raise RuntimeError("user boom")
+    assert mocks["abort_multipart_upload"].call_count == 1
+    assert mocks["complete_multipart_upload"].call_count == 0
+    assert await _active_uploads_for(ctx_err_path) == []
+    assert not await client.exists(ctx_err_path)
+
+    # 2. Error during upload_part
+    part_err_path = f"{testdir}/abort_part.bin"
+    with patch.object(raw, "upload_part", new=AsyncMock(side_effect=RuntimeError("part fail"))):
+        with patch.object(
+            raw, "abort_multipart_upload", wraps=raw.abort_multipart_upload
+        ) as abort_spy:
+            with pytest.raises(RuntimeError, match="part fail"):
+                async with client.open(
+                    part_err_path, mode="wb", chunk_size=one_mib, upload_interval=0
+                ) as f:
+                    await f.write(b"B" * (6 * one_mib))
+            assert abort_spy.call_count == 1
+    assert await _active_uploads_for(part_err_path) == []
+
+    # 3. Error during complete_multipart_upload
+    complete_err_path = f"{testdir}/abort_complete.bin"
+    with patch.object(
+        raw,
+        "complete_multipart_upload",
+        new=AsyncMock(side_effect=RuntimeError("complete fail")),
+    ):
+        with patch.object(
+            raw, "abort_multipart_upload", wraps=raw.abort_multipart_upload
+        ) as abort_spy:
+            with pytest.raises(RuntimeError, match="complete fail"):
+                async with client.open(
+                    complete_err_path, mode="wb", chunk_size=one_mib, upload_interval=0
+                ) as f:
+                    await f.write(b"C" * (6 * one_mib))
+            assert abort_spy.call_count == 1
+    assert await _active_uploads_for(complete_err_path) == []
+
+    # 4. Error during upload_part_copy in >= 5 MiB append (and abort error suppressed)
+    copy_err_path = f"{testdir}/abort_copy.bin"
+    original = b"O" * (5 * one_mib)
+    await client.write_bytes(copy_err_path, original)
+    with patch.object(
+        raw, "upload_part_copy", new=AsyncMock(side_effect=RuntimeError("copy fail"))
+    ):
+        with patch.object(
+            raw, "abort_multipart_upload", new=AsyncMock(side_effect=RuntimeError("abort fail"))
+        ) as abort_mock:
+            with pytest.raises(RuntimeError, match="copy fail"):
+                async with client.open(copy_err_path, mode="ab", upload_interval=0) as f:
+                    await f.write(b"tail")
+            assert abort_mock.call_count == 1
+    assert await client.read_bytes(copy_err_path) == original
+
+
+async def test_asyncs3client_multipart_rate_limit_and_warning_threshold(testdir):
+    """upload_interval sleeps and upload_warning_threshold apply per actual S3 upload."""
+    from unittest.mock import AsyncMock, patch
+
+    client = AsyncS3Client()
+    file_path = f"{testdir}/rate_limit.bin"
+    one_mib = 1024 * 1024
+
+    with patch("panpath.s3_async_client.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        with pytest.warns(ResourceWarning, match="flushed 2 times"):
+            async with client.open(
+                file_path,
+                mode="wb",
+                chunk_size=one_mib,
+                upload_interval=0.5,
+                upload_warning_threshold=2,
+            ) as f:
+                # Two writes: Part 1 (5 MiB) + final Part 2 (1 MiB) = 2 actual uploads
+                await f.write(b"R" * (5 * one_mib))
+                await f.write(b"R" * one_mib)
+        positive_sleeps = [c.args[0] for c in mock_sleep.call_args_list if c.args and c.args[0] > 0]
+        assert len(positive_sleeps) == 1
+    assert await client.read_bytes(file_path) == b"R" * (6 * one_mib)
