@@ -2644,6 +2644,20 @@
 
         <span class="k">return</span> <span class="k">await</span> <span class="n">aiofiles</span><span class="o">.</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">))</span>  <span class="c1"># type: ignore[no-any-return]</span>
 
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_path_info</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span><span id="panpath.local_path.LocalPath.a_path_info"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath.a_path_info" href="../../panpath.local_path/#panpath.local_path.LocalPath.a_path_info">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return ``(exists, is_dir)`` for this path (async)."""</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">HAS_AIOFILES</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="n">MissingDependencyError</span><span class="p">(</span>
+                <span class="n">backend</span><span class="o">=</span><span class="s2">"async local paths"</span><span class="p">,</span>
+                <span class="n">package</span><span class="o">=</span><span class="s2">"aiofiles"</span><span class="p">,</span>
+                <span class="n">extra</span><span class="o">=</span><span class="s2">"all-async"</span><span class="p">,</span>
+            <span class="p">)</span>
+
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="k">await</span> <span class="n">aiofiles</span><span class="o">.</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">)),</span>
+            <span class="k">await</span> <span class="n">aiofiles</span><span class="o">.</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">)),</span>
+        <span class="p">)</span>
+
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_read_bytes</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bytes</span><span class="p">:</span><span id="panpath.local_path.LocalPath.a_read_bytes"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath.a_read_bytes" href="../../panpath.local_path/#panpath.local_path.LocalPath.a_read_bytes">DOCS</a>
 <span class="w">        </span><span class="sd">"""Read file as bytes (async)."""</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">HAS_AIOFILES</span><span class="p">:</span>
@@ -2822,6 +2836,10 @@
             <span class="n">errors</span><span class="o">=</span><span class="n">errors</span><span class="p">,</span>
             <span class="n">newline</span><span class="o">=</span><span class="n">newline</span><span class="p">,</span>
         <span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">path_info</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span><span id="panpath.local_path.LocalPath.path_info"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath.path_info" href="../../panpath.local_path/#panpath.local_path.LocalPath.path_info">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return ``(exists, is_dir)`` for this path."""</span>
+        <span class="k">return</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">)),</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">))</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">rename</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="s2">"Path"</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">"PanPath"</span><span class="p">:</span>  <span class="c1"># type: ignore[override]</span><span id="panpath.local_path.LocalPath.rename"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath.rename" href="../../panpath.local_path/#panpath.local_path.LocalPath.rename">DOCS</a>
 <span class="w">        </span><span class="sd">"""Rename the file or directory to target.</span>

@@ -2204,6 +2204,10 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">is_file</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Check if path is a file."""</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">path_info</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span><span id="panpath.clients.SyncClient.path_info"></span><a class="mkapi-docs-link" title="panpath.clients.SyncClient.path_info" href="../../panpath.clients/#panpath.clients.SyncClient.path_info">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return ``(exists, is_dir)`` for *path*."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">path</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_dir</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
+
     <span class="nd">@abstractmethod</span><span id="panpath.clients.SyncClient.stat"></span><a class="mkapi-docs-link" title="panpath.clients.SyncClient.stat" href="../../panpath.clients/#panpath.clients.SyncClient.stat">DOCS</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">stat</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Get file stats."""</span>
@@ -2541,6 +2545,13 @@
     <span class="nd">@abstractmethod</span><span id="panpath.clients.AsyncClient.is_file"></span><a class="mkapi-docs-link" title="panpath.clients.AsyncClient.is_file" href="../../panpath.clients/#panpath.clients.AsyncClient.is_file">DOCS</a>
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">is_file</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Check if path is a file."""</span>
+
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">path_info</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="nb">bool</span><span class="p">]:</span><span id="panpath.clients.AsyncClient.path_info"></span><a class="mkapi-docs-link" title="panpath.clients.AsyncClient.path_info" href="../../panpath.clients/#panpath.clients.AsyncClient.path_info">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return ``(exists, is_dir)`` for *path*.</span>
+
+<span class="sd">        Backends override this to answer both questions in one request.</span>
+<span class="sd">        """</span>
+        <span class="k">return</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">exists</span><span class="p">(</span><span class="n">path</span><span class="p">),</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_dir</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
 
     <span class="nd">@abstractmethod</span><span id="panpath.clients.AsyncClient.stat"></span><a class="mkapi-docs-link" title="panpath.clients.AsyncClient.stat" href="../../panpath.clients/#panpath.clients.AsyncClient.stat">DOCS</a>
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">stat</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
