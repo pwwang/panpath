@@ -586,6 +586,20 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         return await aiofiles.os.path.isdir(str(self))  # type: ignore[no-any-return]
 
+    async def a_path_info(self) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for this path (async)."""
+        if not HAS_AIOFILES:
+            raise MissingDependencyError(
+                backend="async local paths",
+                package="aiofiles",
+                extra="all-async",
+            )
+
+        return (
+            await aiofiles.os.path.exists(str(self)),
+            await aiofiles.os.path.isdir(str(self)),
+        )
+
     async def a_read_bytes(self) -> bytes:
         """Read file as bytes (async)."""
         if not HAS_AIOFILES:
@@ -764,6 +778,10 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
             errors=errors,
             newline=newline,
         )
+
+    def path_info(self) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for this path."""
+        return os.path.exists(str(self)), os.path.isdir(str(self))
 
     def rename(self, target: Union[str, "Path"]) -> "PanPath":  # type: ignore[override]
         """Rename the file or directory to target.

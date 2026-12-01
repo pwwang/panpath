@@ -146,6 +146,10 @@ class SyncClient(Client, ABC):
     def is_file(self, path: str) -> bool:
         """Check if path is a file."""
 
+    def path_info(self, path: str) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for *path*."""
+        return self.exists(path), self.is_dir(path)
+
     @abstractmethod
     def stat(self, path: str) -> Any:
         """Get file stats."""
@@ -483,6 +487,13 @@ class AsyncClient(Client, ABC):
     @abstractmethod
     async def is_file(self, path: str) -> bool:
         """Check if path is a file."""
+
+    async def path_info(self, path: str) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for *path*.
+
+        Backends override this to answer both questions in one request.
+        """
+        return await self.exists(path), await self.is_dir(path)
 
     @abstractmethod
     async def stat(self, path: str) -> Any:

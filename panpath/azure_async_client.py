@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Tuple, Union, cast
 
 import os
+from panpath._path_probe import classify_listed_names
 from panpath.clients import AsyncClient, AsyncFileHandle
 from panpath.exceptions import MissingDependencyError, NoStatError
 
@@ -222,6 +223,27 @@ class AsyncAzureBlobClient(AsyncClient):
 
         blob_client = client.get_blob_client(container_name, blob_name.rstrip("/"))
         return await blob_client.exists()
+
+    async def path_info(self, path: str) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for an Azure path from one listing request."""
+        container_name, blob_name = self.__class__._parse_path(path)
+        key = blob_name.rstrip("/")
+        if not key:
+            return (True, True) if await self.exists(path) else (False, False)
+
+        client = await self._get_client()
+        container_client = client.get_container_client(container_name)
+        names: list[str] = []
+        try:
+            async for item in container_client.list_blobs(
+                name_starts_with=key, results_per_page=3, timeout=5
+            ):
+                names.append(item.name)
+                if len(names) == 3:
+                    break
+        except ResourceNotFoundError:
+            return False, False
+        return classify_listed_names(names, key)
 
     async def stat(self, path: str) -> os.stat_result:
         """Get Azure blob metadata."""

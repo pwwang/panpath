@@ -6,8 +6,9 @@ import asyncio
 import datetime
 import os
 import sys
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Tuple, Union, cast
 
+from panpath._path_probe import classify_listed_names
 from panpath.clients import AsyncClient, AsyncFileHandle
 from panpath.exceptions import MissingDependencyError, NoStatError
 
@@ -278,6 +279,26 @@ class AsyncGSClient(AsyncClient):
     async def is_file(self, path: str) -> bool:
         """Check if GCS path is a file."""
         return not await self.is_dir(path) and await self.exists(path)
+
+    async def path_info(self, path: str) -> Tuple[bool, bool]:
+        """Return ``(exists, is_dir)`` for a GCS path from one listing request."""
+        bucket_name, blob_name = self.__class__._parse_path(path)
+        key = blob_name.rstrip("/")
+        if not key:
+            return (True, True) if await self.exists(path) else (False, False)
+
+        storage = await self._get_client()
+        try:
+            response = await storage.list_objects(
+                bucket_name,
+                params={"prefix": key, "maxResults": 3},  # type: ignore[dict-item]
+            )
+        except Exception:  # pragma: no cover - matches exists()/is_dir()
+            return False, False
+        return classify_listed_names(
+            (item["name"] for item in response.get("items", [])),
+            key,
+        )
 
     async def stat(self, path: str) -> os.stat_result:
         """Get GCS blob metadata."""
