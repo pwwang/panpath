@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.0]
+
+- perf: stream S3 writes with multipart upload and server-side upload_part_copy append (#10)
+- perf: answer (exists, is_dir) from a single listing in path_info (#11)
+
 ## [0.4.14]
 
 - fix(tests): unbreak CI under moto 5.2.6 request-only setup_class (#9)
