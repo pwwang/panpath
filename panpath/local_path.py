@@ -2,6 +2,7 @@
 # pyright: reportPossiblyUnboundVariable=false
 
 import asyncio
+import errno
 import fnmatch
 import os
 import re
@@ -256,6 +257,45 @@ except ImportError:
     HAS_AIOFILES = False
 
 
+# Metadata failures that mean "this filesystem will not let me set metadata"
+# rather than "the data transfer failed". Kept in one place so the sync and
+# async copy paths cannot disagree.
+_COPYSTAT_TOLERATED_ERRNOS = frozenset(
+    value
+    for value in (
+        errno.EPERM,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if value is not None
+)
+
+
+def _copystat_best_effort(
+    src: Union[str, "Path"],
+    dst: Union[str, "Path"],
+    follow_symlinks: bool,
+) -> None:
+    """Copy metadata from src to dst, forgiving metadata-only refusals.
+
+    ``shutil.copystat`` runs after the file contents have already been
+    transferred. Some filesystems -- FUSE mounts such as gcsfuse, and some
+    container or network volumes -- permit writes but refuse metadata
+    mutations with ``EPERM`` or ``ENOTSUP``/``EOPNOTSUPP``. Because the data
+    is already in place, those specific errnos are swallowed and the
+    timestamp is best-effort. Every other ``OSError`` -- including ``ENOSPC``,
+    ``EACCES`` on a write, and a missing source -- still propagates, since
+    forgiving it could leave truncated or missing output. ``EACCES`` is
+    deliberately not swallowed: no filesystem was found that permits the data
+    write but refuses ``utime`` with it.
+    """
+    try:
+        shutil.copystat(str(src), str(dst), follow_symlinks=follow_symlinks)
+    except OSError as exc:
+        if exc.errno not in _COPYSTAT_TOLERATED_ERRNOS:
+            raise
+
+
 class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
     """Local filesystem path (drop-in replacement for pathlib.Path).
 
@@ -347,6 +387,11 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         Can copy between cloud and local paths.
 
+        File contents are always preserved; metadata (timestamps and mode) is
+        applied best-effort. A destination filesystem that refuses metadata
+        updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful
+        data transfer into an error; all other failures propagate.
+
         Args:
             target: Destination path (can be cloud or local)
 
@@ -359,9 +404,9 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         if CloudPath._is_cross_storage_op(str(self), target_str):
             await CloudPath._a_copy_cross_storage(self, target_str, follow_symlinks=follow_symlinks)
         else:
-            # shutil.copy2 is genuinely blocking; keep it off the event loop.
+            # The sync local copy is genuinely blocking; keep it off the loop.
             await asyncio.to_thread(
-                shutil.copy2, str(self), target_str, follow_symlinks=follow_symlinks
+                self._copy_local, target_str, follow_symlinks=follow_symlinks
             )
 
         return PanPath(target_str)
@@ -372,6 +417,11 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         follow_symlinks: bool = True,
     ) -> "PanPath":
         """Recursively copy the directory and all its contents to the target path.
+
+        File contents are always preserved; per-entry metadata (timestamps and
+        mode) is applied best-effort. A destination filesystem that refuses
+        metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a
+        successful data transfer into an error; all other failures propagate.
 
         Args:
             target: Destination PanPath to copy to.
@@ -805,10 +855,21 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         return PanPath(target_str)
 
+    def _copy_local(self, target: Union[str, "Path"], follow_symlinks: bool = True) -> None:
+        """Copy local file contents, then apply metadata best-effort."""
+        target_str = str(target)
+        shutil.copyfile(str(self), target_str, follow_symlinks=follow_symlinks)
+        _copystat_best_effort(str(self), target_str, follow_symlinks)
+
     def copy(self, target: Union[str, "Path"], follow_symlinks: bool = True) -> "PanPath":
         """Copy file to target.
 
         Can copy between cloud and local paths.
+
+        File contents are always preserved; metadata (timestamps and mode) is
+        applied best-effort. A destination filesystem that refuses metadata
+        updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful
+        data transfer into an error; all other failures propagate.
 
         Args:
             target: Destination path (can be cloud or local)
@@ -821,7 +882,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         if CloudPath._is_cross_storage_op(str(self), target_str):
             CloudPath._copy_cross_storage(self, target_str, follow_symlinks=follow_symlinks)
         else:
-            shutil.copy2(str(self), target_str, follow_symlinks=follow_symlinks)
+            self._copy_local(target, follow_symlinks=follow_symlinks)
 
         return PanPath(target)
 
@@ -831,6 +892,11 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         follow_symlinks: bool = True,
     ) -> "PanPath":
         """Recursively copy the directory and all its contents to the target path.
+
+        File contents are always preserved; per-entry metadata (timestamps and
+        mode) is applied best-effort. A destination filesystem that refuses
+        metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a
+        successful data transfer into an error; all other failures propagate.
 
         Args:
             target: Destination PanPath to copy to.
@@ -861,7 +927,9 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                         str(dest_path),
                         target_is_directory=True,
                     )
-                    shutil.copystat(str(src_path), str(dest_path), follow_symlinks=False)
+                    _copystat_best_effort(
+                        str(src_path), str(dest_path), follow_symlinks=False
+                    )
                 else:
                     src_path.copy(dest_path, follow_symlinks=follow_symlinks)
 

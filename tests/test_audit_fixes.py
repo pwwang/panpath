@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+import errno
 import gc
 import io
 import os
@@ -1496,3 +1497,120 @@ async def test_async_s3_client_fresh_not_reported_closed():
         await client.close()
 
     assert client._is_client_closed(sdk1) is True
+
+
+def _deny_utime(monkeypatch, predicate=None):
+    """Make os.utime raise EPERM, as metadata-restricted FUSE mounts do."""
+    real_utime = os.utime
+
+    def deny(path, *args, **kwargs):
+        if predicate is None or predicate(path, *args, **kwargs):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+        return real_utime(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", deny)
+
+
+def test_copy_tolerates_utime_eperm(tmp_path, monkeypatch):
+    """A refused timestamp update must not discard successfully copied data."""
+    src = tmp_path / "src.txt"
+    src.write_text("payload")
+    dst = tmp_path / "dst.txt"
+
+    _deny_utime(monkeypatch)
+    result = PanPath(src).copy(dst)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert dst.read_text() == "payload"
+
+
+def test_copytree_tolerates_utime_eperm(tmp_path, monkeypatch):
+    """A multi-directory tree still lands when utime is refused everywhere."""
+    src = tmp_path / "src"
+    (src / "a").mkdir(parents=True)
+    (src / "a" / "one.txt").write_text("one")
+    (src / "b").mkdir()
+    (src / "b" / "two.txt").write_text("two")
+    (src / "root.txt").write_text("root")
+    (src / "empty").mkdir()
+
+    dst = tmp_path / "dst"
+    _deny_utime(monkeypatch)
+    PanPath(src).copytree(dst)
+
+    assert (dst / "root.txt").read_text() == "root"
+    assert (dst / "a" / "one.txt").read_text() == "one"
+    assert (dst / "b" / "two.txt").read_text() == "two"
+    assert (dst / "empty").is_dir()
+
+
+def test_copy_still_raises_on_write_failure(tmp_path):
+    """Tolerating metadata errors must not hide a real data-transfer failure."""
+    src = tmp_path / "src.txt"
+    src.write_text("payload")
+
+    with pytest.raises(FileNotFoundError):
+        PanPath(src).copy(tmp_path / "missing" / "dst.txt")
+
+    with pytest.raises(FileNotFoundError):
+        PanPath(tmp_path / "nope.txt").copy(tmp_path / "dst.txt")
+
+
+def test_copytree_tolerates_utime_eperm_on_directory_symlink(tmp_path, monkeypatch):
+    """The directory-symlink copystat branch is best-effort too."""
+    src = tmp_path / "src"
+    (src / "real").mkdir(parents=True)
+    (src / "real" / "real.txt").write_text("content")
+    _symlink_or_skip(src / "real", src / "linkdir")
+
+    real_utime = os.utime
+
+    def deny_symlink_utime(path, *args, **kwargs):
+        if kwargs.get("follow_symlinks") is False and os.path.islink(str(path)):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+        return real_utime(path, *args, **kwargs)
+
+    # copystat only calls a follow_symlinks-capable function that is registered
+    # here; without this it silently substitutes a no-op for the replacement.
+    monkeypatch.setattr(os, "utime", deny_symlink_utime)
+    monkeypatch.setattr(
+        os, "supports_follow_symlinks", os.supports_follow_symlinks | {deny_symlink_utime}
+    )
+
+    dst = tmp_path / "dst"
+    PanPath(src).copytree(dst, follow_symlinks=False)
+
+    assert os.path.islink(dst / "linkdir")
+    assert os.readlink(dst / "linkdir") == os.readlink(src / "linkdir")
+    assert (dst / "real" / "real.txt").read_text() == "content"
+
+
+async def test_a_copytree_tolerates_utime_eperm(tmp_path, monkeypatch):
+    """The async tree copy delegates to the same tolerant metadata path."""
+    src = tmp_path / "src"
+    (src / "a").mkdir(parents=True)
+    (src / "a" / "one.txt").write_text("one")
+    (src / "root.txt").write_text("root")
+
+    dst = tmp_path / "dst"
+    _deny_utime(monkeypatch)
+    result = await PanPath(src).a_copytree(dst)
+
+    assert isinstance(result, LocalPath)
+    assert str(result) == str(dst)
+    assert (dst / "root.txt").read_text() == "root"
+    assert (dst / "a" / "one.txt").read_text() == "one"
+
+
+def test_copy_still_preserves_mtime_when_permitted(tmp_path):
+    """Metadata is still applied wherever the filesystem allows it."""
+    src = tmp_path / "src.txt"
+    src.write_text("payload")
+    stamp_ns = 1_600_000_000_000_000_000
+    os.utime(src, ns=(stamp_ns, stamp_ns))
+    dst = tmp_path / "dst.txt"
+
+    PanPath(src).copy(dst)
+
+    assert dst.stat().st_mtime_ns == stamp_ns
