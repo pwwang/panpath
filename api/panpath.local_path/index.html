@@ -5849,6 +5849,10 @@ directory of the Path object.</p>
 <div class="mkapi-docstring">
 <div class="mkapi-section">
       <div class="mkapi-section-body"><p>Copy file to target.</p><p>Can copy between cloud and local paths.</p>
+<p>File contents are always preserved; metadata (timestamps and mode) is
+applied best-effort. A destination filesystem that refuses metadata
+updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful
+data transfer into an error; all other failures propagate.</p>
 </div>
     </div>
   <div class="mkapi-section parameters">
@@ -5888,7 +5892,11 @@ directory of the Path object.</p>
 </div>
 <div class="mkapi-docstring">
 <div class="mkapi-section">
-      <div class="mkapi-section-body"><p>Recursively copy the directory and all its contents to the target path.</p></div>
+      <div class="mkapi-section-body"><p>Recursively copy the directory and all its contents to the target path.</p><p>File contents are always preserved; per-entry metadata (timestamps and
+mode) is applied best-effort. A destination filesystem that refuses
+metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a
+successful data transfer into an error; all other failures propagate.</p>
+</div>
     </div>
   <div class="mkapi-section parameters">
       <div class="mkapi-section-name parameters">
@@ -6586,6 +6594,10 @@ directory of the Path object.</p>
 <div class="mkapi-docstring">
 <div class="mkapi-section">
       <div class="mkapi-section-body"><p>Copy file to target.</p><p>Can copy between cloud and local paths.</p>
+<p>File contents are always preserved; metadata (timestamps and mode) is
+applied best-effort. A destination filesystem that refuses metadata
+updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful
+data transfer into an error; all other failures propagate.</p>
 </div>
     </div>
   <div class="mkapi-section parameters">
@@ -6628,7 +6640,11 @@ directory of the Path object.</p>
 </div>
 <div class="mkapi-docstring">
 <div class="mkapi-section">
-      <div class="mkapi-section-body"><p>Recursively copy the directory and all its contents to the target path.</p></div>
+      <div class="mkapi-section-body"><p>Recursively copy the directory and all its contents to the target path.</p><p>File contents are always preserved; per-entry metadata (timestamps and
+mode) is applied best-effort. A destination filesystem that refuses
+metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a
+successful data transfer into an error; all other failures propagate.</p>
+</div>
     </div>
   <div class="mkapi-section parameters">
       <div class="mkapi-section-name parameters">

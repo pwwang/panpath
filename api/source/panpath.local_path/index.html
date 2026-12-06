@@ -2060,6 +2060,7 @@
 <span class="c1"># pyright: reportPossiblyUnboundVariable=false</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">errno</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">fnmatch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
@@ -2314,6 +2315,45 @@
     <span class="n">HAS_AIOFILES</span> <span class="o">=</span> <span class="kc">False</span>
 
 
+<span class="c1"># Metadata failures that mean "this filesystem will not let me set metadata"</span>
+<span class="c1"># rather than "the data transfer failed". Kept in one place so the sync and</span>
+<span class="c1"># async copy paths cannot disagree.</span>
+<span class="n">_COPYSTAT_TOLERATED_ERRNOS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="n">value</span>
+    <span class="k">for</span> <span class="n">value</span> <span class="ow">in</span> <span class="p">(</span>
+        <span class="n">errno</span><span class="o">.</span><span class="n">EPERM</span><span class="p">,</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">errno</span><span class="p">,</span> <span class="s2">"ENOTSUP"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">errno</span><span class="p">,</span> <span class="s2">"EOPNOTSUPP"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_copystat_best_effort</span><span class="p">(</span>
+    <span class="n">src</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="s2">"Path"</span><span class="p">],</span>
+    <span class="n">dst</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="s2">"Path"</span><span class="p">],</span>
+    <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Copy metadata from src to dst, forgiving metadata-only refusals.</span>
+
+<span class="sd">    ``shutil.copystat`` runs after the file contents have already been</span>
+<span class="sd">    transferred. Some filesystems -- FUSE mounts such as gcsfuse, and some</span>
+<span class="sd">    container or network volumes -- permit writes but refuse metadata</span>
+<span class="sd">    mutations with ``EPERM`` or ``ENOTSUP``/``EOPNOTSUPP``. Because the data</span>
+<span class="sd">    is already in place, those specific errnos are swallowed and the</span>
+<span class="sd">    timestamp is best-effort. Every other ``OSError`` -- including ``ENOSPC``,</span>
+<span class="sd">    ``EACCES`` on a write, and a missing source -- still propagates, since</span>
+<span class="sd">    forgiving it could leave truncated or missing output. ``EACCES`` is</span>
+<span class="sd">    deliberately not swallowed: no filesystem was found that permits the data</span>
+<span class="sd">    write but refuses ``utime`` with it.</span>
+<span class="sd">    """</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">shutil</span><span class="o">.</span><span class="n">copystat</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">src</span><span class="p">),</span> <span class="nb">str</span><span class="p">(</span><span class="n">dst</span><span class="p">),</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OSError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">exc</span><span class="o">.</span><span class="n">errno</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_COPYSTAT_TOLERATED_ERRNOS</span><span class="p">:</span>
+            <span class="k">raise</span>
+
+
 <span class="k">class</span><span class="w"> </span><span class="nc">LocalPath</span><span class="p">(</span><span class="n">_ConcretePath</span><span class="p">,</span> <span class="n">PanPath</span><span class="p">):</span>  <span class="c1"># type: ignore[valid-type, misc]</span><span id="panpath.local_path.LocalPath"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath" href="../../panpath.local_path/#panpath.local_path.LocalPath">DOCS</a>
 <span class="w">    </span><span class="sd">"""Local filesystem path (drop-in replacement for pathlib.Path).</span>
 
@@ -2405,6 +2445,11 @@
 
 <span class="sd">        Can copy between cloud and local paths.</span>
 
+<span class="sd">        File contents are always preserved; metadata (timestamps and mode) is</span>
+<span class="sd">        applied best-effort. A destination filesystem that refuses metadata</span>
+<span class="sd">        updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful</span>
+<span class="sd">        data transfer into an error; all other failures propagate.</span>
+
 <span class="sd">        Args:</span>
 <span class="sd">            target: Destination path (can be cloud or local)</span>
 
@@ -2417,9 +2462,9 @@
         <span class="k">if</span> <span class="n">CloudPath</span><span class="o">.</span><span class="n">_is_cross_storage_op</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">):</span>
             <span class="k">await</span> <span class="n">CloudPath</span><span class="o">.</span><span class="n">_a_copy_cross_storage</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># shutil.copy2 is genuinely blocking; keep it off the event loop.</span>
+            <span class="c1"># The sync local copy is genuinely blocking; keep it off the loop.</span>
             <span class="k">await</span> <span class="n">asyncio</span><span class="o">.</span><span class="n">to_thread</span><span class="p">(</span>
-                <span class="n">shutil</span><span class="o">.</span><span class="n">copy2</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_copy_local</span><span class="p">,</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span>
             <span class="p">)</span>
 
         <span class="k">return</span> <span class="n">PanPath</span><span class="p">(</span><span class="n">target_str</span><span class="p">)</span>
@@ -2430,6 +2475,11 @@
         <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"PanPath"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Recursively copy the directory and all its contents to the target path.</span>
+
+<span class="sd">        File contents are always preserved; per-entry metadata (timestamps and</span>
+<span class="sd">        mode) is applied best-effort. A destination filesystem that refuses</span>
+<span class="sd">        metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a</span>
+<span class="sd">        successful data transfer into an error; all other failures propagate.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            target: Destination PanPath to copy to.</span>
@@ -2863,10 +2913,21 @@
 
         <span class="k">return</span> <span class="n">PanPath</span><span class="p">(</span><span class="n">target_str</span><span class="p">)</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_copy_local</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="s2">"Path"</span><span class="p">],</span> <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Copy local file contents, then apply metadata best-effort."""</span>
+        <span class="n">target_str</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
+        <span class="n">shutil</span><span class="o">.</span><span class="n">copyfile</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
+        <span class="n">_copystat_best_effort</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="p">)</span>
+
     <span class="k">def</span><span class="w"> </span><span class="nf">copy</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="s2">"Path"</span><span class="p">],</span> <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"PanPath"</span><span class="p">:</span><span id="panpath.local_path.LocalPath.copy"></span><a class="mkapi-docs-link" title="panpath.local_path.LocalPath.copy" href="../../panpath.local_path/#panpath.local_path.LocalPath.copy">DOCS</a>
 <span class="w">        </span><span class="sd">"""Copy file to target.</span>
 
 <span class="sd">        Can copy between cloud and local paths.</span>
+
+<span class="sd">        File contents are always preserved; metadata (timestamps and mode) is</span>
+<span class="sd">        applied best-effort. A destination filesystem that refuses metadata</span>
+<span class="sd">        updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a successful</span>
+<span class="sd">        data transfer into an error; all other failures propagate.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            target: Destination path (can be cloud or local)</span>
@@ -2879,7 +2940,7 @@
         <span class="k">if</span> <span class="n">CloudPath</span><span class="o">.</span><span class="n">_is_cross_storage_op</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">):</span>
             <span class="n">CloudPath</span><span class="o">.</span><span class="n">_copy_cross_storage</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">shutil</span><span class="o">.</span><span class="n">copy2</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="bp">self</span><span class="p">),</span> <span class="n">target_str</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_copy_local</span><span class="p">(</span><span class="n">target</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
 
         <span class="k">return</span> <span class="n">PanPath</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
 
@@ -2889,6 +2950,11 @@
         <span class="n">follow_symlinks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"PanPath"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Recursively copy the directory and all its contents to the target path.</span>
+
+<span class="sd">        File contents are always preserved; per-entry metadata (timestamps and</span>
+<span class="sd">        mode) is applied best-effort. A destination filesystem that refuses</span>
+<span class="sd">        metadata updates with EPERM or ENOTSUP/EOPNOTSUPP does not turn a</span>
+<span class="sd">        successful data transfer into an error; all other failures propagate.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            target: Destination PanPath to copy to.</span>
@@ -2919,7 +2985,9 @@
                         <span class="nb">str</span><span class="p">(</span><span class="n">dest_path</span><span class="p">),</span>
                         <span class="n">target_is_directory</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
                     <span class="p">)</span>
-                    <span class="n">shutil</span><span class="o">.</span><span class="n">copystat</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">src_path</span><span class="p">),</span> <span class="nb">str</span><span class="p">(</span><span class="n">dest_path</span><span class="p">),</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+                    <span class="n">_copystat_best_effort</span><span class="p">(</span>
+                        <span class="nb">str</span><span class="p">(</span><span class="n">src_path</span><span class="p">),</span> <span class="nb">str</span><span class="p">(</span><span class="n">dest_path</span><span class="p">),</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="kc">False</span>
+                    <span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">src_path</span><span class="o">.</span><span class="n">copy</span><span class="p">(</span><span class="n">dest_path</span><span class="p">,</span> <span class="n">follow_symlinks</span><span class="o">=</span><span class="n">follow_symlinks</span><span class="p">)</span>
 
