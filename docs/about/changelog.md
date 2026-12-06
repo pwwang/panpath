@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.1]
+
+- fix: tolerate refused metadata updates in local copy and copytree (#12)
+
 ## [0.5.0]
 
 - perf: stream S3 writes with multipart upload and server-side upload_part_copy append (#10)
