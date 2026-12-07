@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.2]
+
+- fix: let large GCS server-side copies outlive the 10s default
+- test: align GCS fake storage with copy/download/upload kwargs
+
 ## [0.5.1]
 
 - fix: tolerate refused metadata updates in local copy and copytree (#12)
