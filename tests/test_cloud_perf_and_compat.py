@@ -13,7 +13,12 @@ import pytest
 
 from panpath import CloudPath
 from panpath.clients import AsyncClient
-from panpath.gs_async_client import AsyncGSClient, HAS_GCLOUD_AIO
+from panpath.gs_async_client import (
+    GCS_COPY_MAX_BYTES_PER_CALL,
+    GCS_COPY_TIMEOUT,
+    AsyncGSClient,
+    HAS_GCLOUD_AIO,
+)
 from panpath.gs_client import GSClient, HAS_GCS
 from panpath.azure_async_client import AsyncAzureBlobClient, HAS_AZURE_AIO
 from panpath.azure_client import AzureBlobClient, HAS_AZURE
@@ -63,8 +68,11 @@ class _FakeStorage:
         self.support_copy = support_copy
         self.page_size = page_size
         self.copy_calls: List[Tuple[str, str, str, Optional[str]]] = []
+        self.copy_kwargs: List[Dict[str, Any]] = []
         self.download_calls: List[Tuple[str, str]] = []
+        self.download_kwargs: List[Dict[str, Any]] = []
         self.upload_calls: List[Tuple[str, str, int]] = []
+        self.upload_kwargs: List[Dict[str, Any]] = []
         self.range_requests: List[Tuple[str, str, Optional[dict]]] = []
         self.session = type("_Sess", (), {"session": type("_Inner", (), {"closed": False})()})()
 
@@ -121,8 +129,11 @@ class _FakeStorage:
             resp["nextPageToken"] = str(end)
         return resp
 
-    async def download(self, bucket: str, blob: str) -> bytes:
+    async def download(
+        self, bucket: str, blob: str, *, timeout: Optional[float] = None
+    ) -> bytes:
         self.download_calls.append((bucket, blob))
+        self.download_kwargs.append({"timeout": timeout})
         if blob not in self.blobs:
             raise _FakeResponseError(404, "not found")
         return self.blobs[blob][1]
@@ -142,9 +153,12 @@ class _FakeStorage:
             return _FakeGSStream(data[start:])
         return _FakeGSStream(data)
 
-    async def upload(self, bucket: str, blob: str, data: bytes) -> None:
+    async def upload(
+        self, bucket: str, blob: str, data: bytes, *, timeout: Optional[float] = None
+    ) -> None:
         raw = bytes(data) if not isinstance(data, str) else data.encode("utf-8")
         self.upload_calls.append((bucket, blob, len(raw)))
+        self.upload_kwargs.append({"timeout": timeout})
         self.blobs[blob] = ("2026-01-02T03:04:05.500000Z", raw)
 
     async def delete(self, bucket: str, blob: str) -> None:
@@ -153,9 +167,17 @@ class _FakeStorage:
         del self.blobs[blob]
 
     async def copy(
-        self, bucket: str, blob: str, destination_bucket: str, *, new_name: Optional[str] = None
+        self,
+        bucket: str,
+        blob: str,
+        destination_bucket: str,
+        *,
+        new_name: Optional[str] = None,
+        params: Optional[dict] = None,
+        timeout: Optional[float] = None,
     ) -> dict:
         self.copy_calls.append((bucket, blob, destination_bucket, new_name))
+        self.copy_kwargs.append({"params": params, "timeout": timeout})
         if not self.support_copy:
             raise _FakeResponseError(405, "Method Not Allowed")
         if blob not in self.blobs:
@@ -237,12 +259,21 @@ async def test_gs_async_server_side_copy_and_fallback() -> None:
     assert len(storage.upload_calls) == 0
     assert storage.blobs["dst.bin"][1] == b"server-copy-payload"
 
+    copy_kwargs = storage.copy_kwargs[0]
+    assert copy_kwargs["timeout"] > 10  # gcloud-aio's default is 10s
+    assert copy_kwargs["params"]["maxBytesRewrittenPerCall"] == str(
+        GCS_COPY_MAX_BYTES_PER_CALL
+    )
+
     # 405 unsupported copy falls back transparently to download+upload
     storage_fb = _FakeStorage(blobs, support_copy=False)
     client_fb = _MockGSAsyncClient(storage_fb)
     await client_fb.copy("gs://bkt/src.bin", "gs://bkt/dst2.bin")
     assert len(storage_fb.copy_calls) == 1
+    assert storage_fb.copy_kwargs[0]["timeout"] == GCS_COPY_TIMEOUT
     assert storage_fb.download_calls == [("bkt", "src.bin")]
+    assert storage_fb.download_kwargs == [{"timeout": GCS_COPY_TIMEOUT}]
+    assert storage_fb.upload_kwargs == [{"timeout": GCS_COPY_TIMEOUT}]
     assert storage_fb.blobs["dst2.bin"][1] == b"server-copy-payload"
 
 
