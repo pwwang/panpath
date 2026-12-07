@@ -2093,6 +2093,13 @@
     <span class="n">ResponseError</span> <span class="o">=</span> <span class="ne">Exception</span>  <span class="c1"># type: ignore[misc, assignment, unused-ignore]</span>
 
 
+<span class="c1"># GCS rewrites a large object over several POSTs, and gcloud-aio applies the</span>
+<span class="c1"># timeout to each one. Its 10s default aborts rewrites that are still making</span>
+<span class="c1"># progress, so give each POST room and cap how much it may rewrite.</span>
+<span class="n">GCS_COPY_TIMEOUT</span> <span class="o">=</span> <span class="mi">600</span>
+<span class="n">GCS_COPY_MAX_BYTES_PER_CALL</span> <span class="o">=</span> <span class="mi">64</span> <span class="o">*</span> <span class="mi">1024</span> <span class="o">*</span> <span class="mi">1024</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_parse_iso_timestamp</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""Parse an ISO-8601 timestamp string into POSIX seconds."""</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">value</span><span class="p">:</span>
@@ -2683,6 +2690,26 @@
         <span class="n">storage</span> <span class="o">=</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_client</span><span class="p">()</span>
         <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">bucket_name</span><span class="p">,</span> <span class="n">blob_name</span><span class="p">,</span> <span class="sa">b</span><span class="s2">""</span><span class="p">)</span>
 
+    <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_destination_matches_source</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">storage</span><span class="p">:</span> <span class="n">Storage</span><span class="p">,</span>
+        <span class="n">src_bucket</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">src_blob</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">tgt_bucket</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="n">tgt_blob</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Check whether a timed-out copy still produced the complete object."""</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">src_meta</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download_metadata</span><span class="p">(</span><span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">)</span>
+            <span class="n">tgt_meta</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download_metadata</span><span class="p">(</span><span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">tgt_blob</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">src_size</span> <span class="o">=</span> <span class="n">src_meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"size"</span><span class="p">)</span>
+        <span class="n">tgt_size</span> <span class="o">=</span> <span class="n">tgt_meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"size"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">src_size</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">tgt_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="nb">int</span><span class="p">(</span><span class="n">tgt_size</span><span class="p">)</span> <span class="o">==</span> <span class="nb">int</span><span class="p">(</span><span class="n">src_size</span><span class="p">)</span>
+
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">_copy_blob_server_side</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">storage</span><span class="p">:</span> <span class="n">Storage</span><span class="p">,</span>
@@ -2696,8 +2723,26 @@
         <span class="n">copy_fn</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">storage</span><span class="p">,</span> <span class="s2">"copy"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">copy_fn</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">try</span><span class="p">:</span>
-                <span class="k">await</span> <span class="n">copy_fn</span><span class="p">(</span><span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">,</span> <span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">new_name</span><span class="o">=</span><span class="n">tgt_blob</span><span class="p">)</span>
+                <span class="k">await</span> <span class="n">copy_fn</span><span class="p">(</span>
+                    <span class="n">src_bucket</span><span class="p">,</span>
+                    <span class="n">src_blob</span><span class="p">,</span>
+                    <span class="n">tgt_bucket</span><span class="p">,</span>
+                    <span class="n">new_name</span><span class="o">=</span><span class="n">tgt_blob</span><span class="p">,</span>
+                    <span class="n">params</span><span class="o">=</span><span class="p">{</span>
+                        <span class="s2">"maxBytesRewrittenPerCall"</span><span class="p">:</span> <span class="nb">str</span><span class="p">(</span><span class="n">GCS_COPY_MAX_BYTES_PER_CALL</span><span class="p">)</span>
+                    <span class="p">},</span>
+                    <span class="n">timeout</span><span class="o">=</span><span class="n">GCS_COPY_TIMEOUT</span><span class="p">,</span>
+                <span class="p">)</span>
                 <span class="k">return</span>
+            <span class="k">except</span> <span class="p">(</span><span class="n">asyncio</span><span class="o">.</span><span class="n">TimeoutError</span><span class="p">,</span> <span class="ne">TimeoutError</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+                <span class="c1"># GCS may finish the rewrite after the client gives up.</span>
+                <span class="k">if</span> <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">_destination_matches_source</span><span class="p">(</span>
+                    <span class="n">storage</span><span class="p">,</span> <span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">,</span> <span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">tgt_blob</span>
+                <span class="p">):</span>
+                    <span class="k">return</span>
+                <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"GCS copy of </span><span class="si">{</span><span class="n">src</span><span class="si">}</span><span class="s2"> timed out after </span><span class="si">{</span><span class="n">GCS_COPY_TIMEOUT</span><span class="si">}</span><span class="s2">s"</span>
+                <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
             <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
                 <span class="n">status</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">e</span><span class="p">,</span> <span class="s2">"status"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">status</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">405</span><span class="p">,</span> <span class="mi">501</span><span class="p">):</span>
@@ -2707,13 +2752,21 @@
                     <span class="k">raise</span>
 
         <span class="k">try</span><span class="p">:</span>
-            <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span><span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">)</span>
+            <span class="n">data</span> <span class="o">=</span> <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">download</span><span class="p">(</span>
+                <span class="n">src_bucket</span><span class="p">,</span> <span class="n">src_blob</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">GCS_COPY_TIMEOUT</span>
+            <span class="p">)</span>
+        <span class="k">except</span> <span class="p">(</span><span class="n">asyncio</span><span class="o">.</span><span class="n">TimeoutError</span><span class="p">,</span> <span class="ne">TimeoutError</span><span class="p">)</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TimeoutError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"GCS copy of </span><span class="si">{</span><span class="n">src</span><span class="si">}</span><span class="s2"> timed out after </span><span class="si">{</span><span class="n">GCS_COPY_TIMEOUT</span><span class="si">}</span><span class="s2">s"</span>
+            <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
             <span class="n">mapped</span> <span class="o">=</span> <span class="n">_map_response_error</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s2">"ResponseError"</span><span class="p">,</span> <span class="n">e</span><span class="p">),</span> <span class="n">src</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">mapped</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="n">mapped</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
             <span class="k">raise</span>
-        <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span><span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">tgt_blob</span><span class="p">,</span> <span class="n">data</span><span class="p">)</span>
+        <span class="k">await</span> <span class="n">storage</span><span class="o">.</span><span class="n">upload</span><span class="p">(</span>
+            <span class="n">tgt_bucket</span><span class="p">,</span> <span class="n">tgt_blob</span><span class="p">,</span> <span class="n">data</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="n">GCS_COPY_TIMEOUT</span>
+        <span class="p">)</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">rename</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">src</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">dst</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.gs_async_client.AsyncGSClient.rename"></span><a class="mkapi-docs-link" title="panpath.gs_async_client.AsyncGSClient.rename" href="../../panpath.gs_async_client/#panpath.gs_async_client.AsyncGSClient.rename">DOCS</a>
 <span class="w">        </span><span class="sd">"""Rename/move file.</span>
