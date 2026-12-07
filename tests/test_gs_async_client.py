@@ -2,6 +2,7 @@ import pytest
 import sys
 from aiohttp import RequestInfo
 from gcloud.aio.storage import Storage
+from gcloud.aio.storage.constants import DEFAULT_TIMEOUT
 from gcloud.aio.storage.storage import ResponseError
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
@@ -21,6 +22,23 @@ def _make_response_error(status: int, message: str = "") -> ResponseError:
     err = ResponseError(request_info, (), status=status, message=message)
     assert type(err) is ResponseError
     return err
+
+
+def _stub_copy_probes(monkeypatch, client):
+    """Make copy()'s pre-flight probes succeed without touching the network."""
+
+    async def exists(path):
+        return True
+
+    async def is_symlink(path):
+        return False
+
+    async def is_dir(path):
+        return False
+
+    monkeypatch.setattr(client, "exists", exists)
+    monkeypatch.setattr(client, "is_symlink", is_symlink)
+    monkeypatch.setattr(client, "is_dir", is_dir)
 
 
 @pytest.fixture
@@ -359,7 +377,6 @@ async def test_asyncgsclient_touch(testdir):
     assert await client.read_bytes(path) == data
 
 
-
 async def test_asyncgsclient_rename(testdir):
     """Test renaming a blob using AsyncGSClient."""
     client = AsyncGSClient()
@@ -494,6 +511,120 @@ async def test_asyncgsclient_copy(testdir):
     await client.mkdir(dirpath, exist_ok=True, parents=True)
     with pytest.raises(IsADirectoryError):
         await client.copy(dirpath, f"{testdir}/copy_of_dir")
+
+
+async def test_copy_passes_timeout_and_bounded_chunk(monkeypatch):
+    """Server-side copy must outlive gcloud-aio's 10s default and bound each POST."""
+    async with AsyncGSClient() as client:
+        storage = await client._get_client()
+        _stub_copy_probes(monkeypatch, client)
+        captured = {}
+
+        async def fake_copy(*args, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        monkeypatch.setattr(storage, "copy", fake_copy)
+
+        await client.copy("gs://bucket/src.bin", "gs://bucket/dst.bin")
+
+        assert captured["timeout"] >= 600
+        assert captured["timeout"] > DEFAULT_TIMEOUT
+        assert captured["params"]["maxBytesRewrittenPerCall"] == str(64 * 1024 * 1024)
+
+
+async def test_copy_treats_timeout_as_success_when_destination_complete(monkeypatch):
+    """A client timeout does not fail the copy when GCS finished the rewrite."""
+    async with AsyncGSClient() as client:
+        storage = await client._get_client()
+        _stub_copy_probes(monkeypatch, client)
+
+        async def timeout_copy(*args, **kwargs):
+            raise TimeoutError()
+
+        async def matching_metadata(*args, **kwargs):
+            return {"size": "1234"}
+
+        monkeypatch.setattr(storage, "copy", timeout_copy)
+        monkeypatch.setattr(storage, "download_metadata", matching_metadata)
+
+        assert await client.copy("gs://bucket/src.bin", "gs://bucket/dst.bin") is None
+
+
+async def test_copy_reraises_timeout_when_destination_incomplete(monkeypatch):
+    """An incomplete destination keeps the timeout but with a useful message."""
+    async with AsyncGSClient() as client:
+        storage = await client._get_client()
+        _stub_copy_probes(monkeypatch, client)
+
+        async def timeout_copy(*args, **kwargs):
+            raise TimeoutError()
+
+        async def partial_metadata(bucket, blob, **kwargs):
+            return {"size": "1234" if blob == "src.bin" else "12"}
+
+        monkeypatch.setattr(storage, "copy", timeout_copy)
+        monkeypatch.setattr(storage, "download_metadata", partial_metadata)
+
+        with pytest.raises(TimeoutError) as excinfo:
+            await client.copy("gs://bucket/src.bin", "gs://bucket/dst.bin")
+
+        assert isinstance(excinfo.value, OSError)
+        assert str(excinfo.value)
+        assert "timed out" in str(excinfo.value).lower()
+
+
+async def test_rename_passes_timeout_and_bounded_chunk(monkeypatch):
+    """rename() shares the bounded, generous-timeout server-side copy."""
+    async with AsyncGSClient() as client:
+        storage = await client._get_client()
+        captured = {}
+
+        async def fake_copy(*args, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+        async def fake_delete(*args, **kwargs):
+            return None
+
+        monkeypatch.setattr(storage, "copy", fake_copy)
+        monkeypatch.setattr(storage, "delete", fake_delete)
+
+        await client.rename("gs://bucket/src.bin", "gs://bucket/dst.bin")
+
+        assert captured["timeout"] >= 600
+        assert captured["timeout"] > DEFAULT_TIMEOUT
+        assert captured["params"]["maxBytesRewrittenPerCall"] == str(64 * 1024 * 1024)
+
+
+async def test_copy_fallback_path_uses_generous_timeout(monkeypatch):
+    """download/upload fallback for unsupported copy must not inherit the 10s default."""
+    async with AsyncGSClient() as client:
+        storage = await client._get_client()
+        _stub_copy_probes(monkeypatch, client)
+        captured = {}
+
+        async def unsupported_copy(*args, **kwargs):
+            raise _make_response_error(501, "Not Implemented")
+
+        async def fake_download(*args, **kwargs):
+            captured["download"] = kwargs
+            return b"data"
+
+        async def fake_upload(*args, **kwargs):
+            captured["upload"] = kwargs
+            return {}
+
+        monkeypatch.setattr(storage, "copy", unsupported_copy)
+        monkeypatch.setattr(storage, "download", fake_download)
+        monkeypatch.setattr(storage, "upload", fake_upload)
+
+        await client.copy("gs://bucket/src.bin", "gs://bucket/dst.bin")
+
+        assert captured["download"]["timeout"] >= 600
+        assert captured["download"]["timeout"] > DEFAULT_TIMEOUT
+        assert captured["upload"]["timeout"] >= 600
+        assert captured["upload"]["timeout"] > DEFAULT_TIMEOUT
 
 
 async def test_asyncgsclient_rmtree_keeps_sibling_prefixes(testdir):

@@ -35,6 +35,13 @@ except ImportError:
     ResponseError = Exception  # type: ignore[misc, assignment, unused-ignore]
 
 
+# GCS rewrites a large object over several POSTs, and gcloud-aio applies the
+# timeout to each one. Its 10s default aborts rewrites that are still making
+# progress, so give each POST room and cap how much it may rewrite.
+GCS_COPY_TIMEOUT = 600
+GCS_COPY_MAX_BYTES_PER_CALL = 64 * 1024 * 1024
+
+
 def _parse_iso_timestamp(value: Optional[str]) -> Optional[float]:
     """Parse an ISO-8601 timestamp string into POSIX seconds."""
     if not value:
@@ -625,6 +632,26 @@ class AsyncGSClient(AsyncClient):
         storage = await self._get_client()
         await storage.upload(bucket_name, blob_name, b"")
 
+    async def _destination_matches_source(
+        self,
+        storage: Storage,
+        src_bucket: str,
+        src_blob: str,
+        tgt_bucket: str,
+        tgt_blob: str,
+    ) -> bool:
+        """Check whether a timed-out copy still produced the complete object."""
+        try:
+            src_meta = await storage.download_metadata(src_bucket, src_blob)
+            tgt_meta = await storage.download_metadata(tgt_bucket, tgt_blob)
+        except Exception:
+            return False
+        src_size = src_meta.get("size")
+        tgt_size = tgt_meta.get("size")
+        if src_size is None or tgt_size is None:
+            return False
+        return int(tgt_size) == int(src_size)
+
     async def _copy_blob_server_side(
         self,
         storage: Storage,
@@ -638,8 +665,26 @@ class AsyncGSClient(AsyncClient):
         copy_fn = getattr(storage, "copy", None)
         if copy_fn is not None:
             try:
-                await copy_fn(src_bucket, src_blob, tgt_bucket, new_name=tgt_blob)
+                await copy_fn(
+                    src_bucket,
+                    src_blob,
+                    tgt_bucket,
+                    new_name=tgt_blob,
+                    params={
+                        "maxBytesRewrittenPerCall": str(GCS_COPY_MAX_BYTES_PER_CALL)
+                    },
+                    timeout=GCS_COPY_TIMEOUT,
+                )
                 return
+            except (asyncio.TimeoutError, TimeoutError) as e:
+                # GCS may finish the rewrite after the client gives up.
+                if await self._destination_matches_source(
+                    storage, src_bucket, src_blob, tgt_bucket, tgt_blob
+                ):
+                    return
+                raise TimeoutError(
+                    f"GCS copy of {src} timed out after {GCS_COPY_TIMEOUT}s"
+                ) from e
             except Exception as e:
                 status = getattr(e, "status", None)
                 if status not in (405, 501):
@@ -649,13 +694,21 @@ class AsyncGSClient(AsyncClient):
                     raise
 
         try:
-            data = await storage.download(src_bucket, src_blob)
+            data = await storage.download(
+                src_bucket, src_blob, timeout=GCS_COPY_TIMEOUT
+            )
+        except (asyncio.TimeoutError, TimeoutError) as e:
+            raise TimeoutError(
+                f"GCS copy of {src} timed out after {GCS_COPY_TIMEOUT}s"
+            ) from e
         except Exception as e:
             mapped = _map_response_error(cast("ResponseError", e), src)
             if mapped is not None:
                 raise mapped from e
             raise
-        await storage.upload(tgt_bucket, tgt_blob, data)
+        await storage.upload(
+            tgt_bucket, tgt_blob, data, timeout=GCS_COPY_TIMEOUT
+        )
 
     async def rename(self, src: str, dst: str) -> None:
         """Rename/move file.
