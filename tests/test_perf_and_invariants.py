@@ -5,9 +5,10 @@ from typing import Any
 
 import pytest
 
-from panpath import AzurePath, GSPath, S3Path
+from panpath import AzurePath, CloudPath, GSPath, LocalPath, PanPath, S3Path
 from panpath._path_probe import classify_listed_names
 from panpath.azure_client import AzureBlobClient
+from panpath.base import _parse_uri
 from panpath.gs_client import GSClient
 from panpath.s3_client import S3Client
 
@@ -200,3 +201,165 @@ class TestClientParsePathAndProbe:
         assert classify_listed_names(names, "target") == (True, True)
         assert classify_listed_names([f"target{i}" for i in range(20)], "target") == (False, False)
         assert classify_listed_names(["a", "target", "b"], "target") == (True, False)
+
+
+class TestPanPathFactoryWithExistingInstance:
+    """2.1: PanPath(existing, ...) joins without mutating existing."""
+
+    def test_cloudpath_single_arg_is_identity_and_multi_arg_joins(self):
+        sync_sentinel: Any = object()
+        async_sentinel: Any = object()
+        g = GSPath("gs://bucket/a", client=sync_sentinel, async_client=async_sentinel)
+        orig_str = str(g)
+        orig_hash = hash(g)
+        orig_raw = list(g._raw_paths) if hasattr(g, "_raw_paths") else None
+
+        assert PanPath(g) is g
+
+        g2 = PanPath(g, "extra")
+        g3 = PanPath(g, "b", "c")
+        g4 = PanPath(g, "/abs")
+
+        assert g2 is not g
+        assert isinstance(g2, GSPath)
+        assert str(g2) == "gs://bucket/a/extra"
+        assert g2 == GSPath("gs://bucket/a/extra")
+        assert g2._client is sync_sentinel
+        assert g2._async_client is async_sentinel
+
+        assert str(g3) == "gs://bucket/a/b/c"
+        assert str(g4) == "gs://bucket/a/abs"
+
+        # Original instance must remain completely untouched
+        assert str(g) == orig_str
+        assert hash(g) == orig_hash
+        if orig_raw is not None:
+            assert g._raw_paths == orig_raw
+
+    def test_localpath_single_arg_is_identity_and_multi_arg_joins(self):
+        lp = PanPath("/tmp/a")
+        orig_str = str(lp)
+        orig_hash = hash(lp)
+        orig_raw = list(lp._raw_paths) if hasattr(lp, "_raw_paths") else None
+
+        assert PanPath(lp) is lp
+
+        lp2 = PanPath(lp, "b", "c")
+        assert lp2 is not lp
+        assert isinstance(lp2, LocalPath)
+        assert str(lp2) == "/tmp/a/b/c"
+        assert lp2 == Path("/tmp/a/b/c")
+
+        assert str(lp) == orig_str
+        assert hash(lp) == orig_hash
+        if orig_raw is not None:
+            assert lp._raw_paths == orig_raw
+
+
+class TestUpperCaseSchemes:
+    """2.2: Upper-case and mixed-case schemes normalize to lower-case."""
+
+    @pytest.mark.parametrize(
+        "raw_uri,expected_uri,expected_cls",
+        [
+            ("GS://bucket/a", "gs://bucket/a", GSPath),
+            ("Gs://bucket/a/b", "gs://bucket/a/b", GSPath),
+            ("S3://bucket/a", "s3://bucket/a", S3Path),
+            ("AZ://container/blob", "az://container/blob", AzurePath),
+            ("AZURE://container/blob", "azure://container/blob", AzurePath),
+            ("Azure://container/blob", "azure://container/blob", AzurePath),
+        ],
+    )
+    def test_uppercase_scheme_normalized(self, raw_uri, expected_uri, expected_cls):
+        p = PanPath(raw_uri)
+        lower = PanPath(expected_uri)
+        assert isinstance(p, expected_cls)
+        assert str(p) == expected_uri
+        assert p == lower
+        assert hash(p) == hash(lower)
+        assert p.parts[0] == lower.parts[0]
+
+    def test_uppercase_scheme_with_extra_args(self):
+        p = PanPath("GS://bucket/a", "b")
+        assert isinstance(p, GSPath)
+        assert str(p) == "gs://bucket/a/b"
+        assert p == PanPath("gs://bucket/a/b")
+
+
+class TestCrossStorageOp:
+    """2.3: _is_cross_storage_op agrees with backend class across all scheme spellings."""
+
+    def test_exhaustive_scheme_matrix(self):
+        uris = [
+            "s3://b/a",
+            "S3://b/a",
+            "gs://b/a",
+            "GS://b/a",
+            "az://b/a",
+            "AZ://b/a",
+            "azure://b/a",
+            "AZURE://b/a",
+            "file:///tmp/a",
+            "FILE:///tmp/a",
+            "/tmp/a",
+        ]
+        for src in uris:
+            for dst in uris:
+                expected = type(PanPath(src)) is not type(PanPath(dst))
+                assert CloudPath._is_cross_storage_op(src, dst) is expected, (src, dst)
+
+    def test_az_and_azure_keep_distinct_prefix_and_str(self):
+        az = PanPath("az://container/blob")
+        azure = PanPath("azure://container/blob")
+        assert str(az) == "az://container/blob"
+        assert az.cloud_prefix == "az://container"
+        assert az.parts[0] == "az:"
+        assert str(azure) == "azure://container/blob"
+        assert azure.cloud_prefix == "azure://container"
+        assert azure.parts[0] == "azure:"
+
+
+class TestFileLocalhostAuthority:
+    """2.4: file://localhost/... strips the localhost authority cleanly."""
+
+    @pytest.mark.parametrize(
+        "uri,expected",
+        [
+            ("file://localhost/tmp/a", "/tmp/a"),
+            ("file://LOCALHOST/tmp/a", "/tmp/a"),
+            ("FILE://localhost/tmp/a", "/tmp/a"),
+            ("file://localhost/", "/"),
+            ("file://localhost", "/"),
+            ("file:///tmp/a", "/tmp/a"),
+            ("file:///localhost/tmp/a", "/localhost/tmp/a"),
+            ("/tmp/a", "/tmp/a"),
+        ],
+    )
+    def test_file_uri_to_local_path(self, uri, expected):
+        p = PanPath(uri)
+        assert isinstance(p, LocalPath)
+        assert str(p) == expected
+
+    def test_parse_uri_preserves_localhost_prefix_dirname(self):
+        assert _parse_uri("file://localhost_dir/a") == (None, "localhost_dir/a")
+
+
+class TestPanPathStubsRaiseNotImplemented:
+    """2.5: Base PanPath async stubs raise NotImplementedError instead of returning None."""
+
+    @pytest.mark.parametrize(
+        "method,args",
+        [
+            ("a_unlink", ()),
+            ("a_mkdir", ()),
+            ("a_touch", ()),
+            ("a_rmdir", ()),
+            ("a_symlink_to", ("/target",)),
+            ("a_rmtree", ()),
+        ],
+    )
+    async def test_stub_raises_not_implemented(self, method, args):
+        dummy = object()
+        fn = getattr(PanPath, method)
+        with pytest.raises(NotImplementedError):
+            await fn(dummy, *args)

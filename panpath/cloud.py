@@ -70,6 +70,9 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         # - Python 3.9-3.11: Fully initialized in __new__()
         # - Python 3.12+: Needs __init__(*args) to set _raw_paths
         if sys.version_info >= (3, 12):
+            if hasattr(self, "_raw_paths"):
+                # Already initialized (e.g., returned from PanPath factory), skip
+                return
             # Python 3.12+ requires calling __init__ with args to set internal properties
             PurePosixPath.__init__(self, *args)  # type: ignore
         # Python 3.9-3.11: already initialized in __new__(), nothing to do
@@ -597,8 +600,12 @@ class CloudPath(PanPath, PurePosixPath, ABC):
     @staticmethod
     def _is_cross_storage_op(src: str, dst: str) -> bool:
         """Check if operation crosses storage boundaries."""
-        src_scheme = src.split("://")[0] if "://" in src else "file"
-        dst_scheme = dst.split("://")[0] if "://" in dst else "file"
+        src_scheme = src.split("://", 1)[0].lower() if "://" in src else "file"
+        dst_scheme = dst.split("://", 1)[0].lower() if "://" in dst else "file"
+        if src_scheme == "az":
+            src_scheme = "azure"
+        if dst_scheme == "az":
+            dst_scheme = "azure"
         return src_scheme != dst_scheme
 
     @staticmethod
