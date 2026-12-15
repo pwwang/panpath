@@ -59,23 +59,14 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         obj = PurePosixPath.__new__(cls, *args)
         obj._client = client
         obj._async_client = async_client
+        if sys.version_info >= (3, 12):
+            # Python 3.12+ builds _raw_paths in __init__; do it here so the
+            # re-entrant __init__ call from the PanPath factory is a no-op.
+            PurePosixPath.__init__(obj, *args)  # type: ignore
         return obj
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Initialize cloud path (clients already handled in __new__())."""
-        # Remove client from kwargs if present (already handled in __new__())
-        kwargs.pop("client", None)
-        kwargs.pop("async_client", None)
-        # Python version compatibility for PurePosixPath.__init__():
-        # - Python 3.9-3.11: Fully initialized in __new__()
-        # - Python 3.12+: Needs __init__(*args) to set _raw_paths
-        if sys.version_info >= (3, 12):
-            if hasattr(self, "_raw_paths"):
-                # Already initialized (e.g., returned from PanPath factory), skip
-                return
-            # Python 3.12+ requires calling __init__ with args to set internal properties
-            PurePosixPath.__init__(self, *args)  # type: ignore
-        # Python 3.9-3.11: already initialized in __new__(), nothing to do
+        """Initialize cloud path (already done in __new__())."""
 
     @property
     def client(self) -> "SyncClient":
