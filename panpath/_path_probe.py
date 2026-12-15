@@ -14,10 +14,11 @@ def classify_listed_names(names: Iterable[str], key: str) -> Tuple[bool, bool]:
     """
     exists = False
     is_dir = False
+    prefix = f"{key}/"
     for name in names:
         if name == key:
             exists = True
-        elif name.startswith(f"{key}/"):
+        elif name.startswith(prefix):
             exists = True
             is_dir = True
     return exists, is_dir
