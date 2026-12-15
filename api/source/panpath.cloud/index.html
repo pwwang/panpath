@@ -2059,6 +2059,7 @@
 <div class="codehilite"><pre><span></span><code><span class="sd">"""Base classes for cloud path implementations."""</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ABC</span><span class="p">,</span> <span class="n">abstractmethod</span>
@@ -2082,6 +2083,19 @@
     <span class="kn">from</span><span class="w"> </span><span class="nn">panpath.clients</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncClient</span><span class="p">,</span> <span class="n">AsyncFileHandle</span><span class="p">,</span> <span class="n">SyncClient</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_split_join_parts</span><span class="p">(</span><span class="n">arg</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Convert a join operand (str or PathLike) into normalized relative parts."""</span>
+    <span class="n">raw</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">fspath</span><span class="p">(</span><span class="n">arg</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">raw</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="s2">"argument should be a str or an os.PathLike object where "</span>
+            <span class="sa">f</span><span class="s2">"__fspath__ returns a str, not </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">!r}</span><span class="s2">"</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="s2">"/"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">raw</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">()</span> <span class="k">if</span> <span class="n">raw</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">""</span><span class="p">,</span> <span class="s2">"."</span><span class="p">)</span> <span class="k">else</span> <span class="p">(</span><span class="n">raw</span><span class="p">,)</span>
+    <span class="k">return</span> <span class="n">PurePosixPath</span><span class="p">(</span><span class="n">raw</span><span class="o">.</span><span class="n">lstrip</span><span class="p">(</span><span class="s2">"/"</span><span class="p">))</span><span class="o">.</span><span class="n">parts</span>
+
+
 <span class="k">class</span><span class="w"> </span><span class="nc">CloudPath</span><span class="p">(</span><span class="n">PanPath</span><span class="p">,</span> <span class="n">PurePosixPath</span><span class="p">,</span> <span class="n">ABC</span><span class="p">):</span><span id="panpath.cloud.CloudPath"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath" href="../../panpath.cloud/#panpath.cloud.CloudPath">DOCS</a>
 <span class="w">    </span><span class="sd">"""Base class for cloud path implementations.</span>
 
@@ -2103,20 +2117,14 @@
         <span class="n">obj</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="fm">__new__</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">)</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="n">client</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">_async_client</span> <span class="o">=</span> <span class="n">async_client</span>
+        <span class="k">if</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
+            <span class="c1"># Python 3.12+ builds _raw_paths in __init__; do it here so the</span>
+            <span class="c1"># re-entrant __init__ call from the PanPath factory is a no-op.</span>
+            <span class="n">PurePosixPath</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">)</span>  <span class="c1"># type: ignore</span>
         <span class="k">return</span> <span class="n">obj</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Initialize cloud path (clients already handled in __new__())."""</span>
-        <span class="c1"># Remove client from kwargs if present (already handled in __new__())</span>
-        <span class="n">kwargs</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"client"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="n">kwargs</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"async_client"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="c1"># Python version compatibility for PurePosixPath.__init__():</span>
-        <span class="c1"># - Python 3.9-3.11: Fully initialized in __new__()</span>
-        <span class="c1"># - Python 3.12+: Needs __init__(*args) to set _raw_paths</span>
-        <span class="k">if</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
-            <span class="c1"># Python 3.12+ requires calling __init__ with args to set internal properties</span>
-            <span class="n">PurePosixPath</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">)</span>  <span class="c1"># type: ignore</span>
-        <span class="c1"># Python 3.9-3.11: already initialized in __new__(), nothing to do</span>
+<span class="w">        </span><span class="sd">"""Initialize cloud path (already done in __new__())."""</span>
 
     <span class="nd">@property</span><span id="panpath.cloud.CloudPath.client"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.client" href="../../panpath.cloud/#panpath.cloud.CloudPath.client">DOCS</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">client</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"SyncClient"</span><span class="p">:</span>
@@ -2149,21 +2157,50 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">_new_cloudpath</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Create a new cloud path preserving client and type.</span>
 
-<span class="sd">        This is called by parent, joinpath, etc. to maintain the path type</span>
+<span class="sd">        This is called by iterdir, glob, walk, etc. to maintain the path type</span>
 <span class="sd">        and associated client.</span>
 <span class="sd">        """</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">client</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_client</span><span class="p">,</span> <span class="n">async_client</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_async_client</span><span class="p">)</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_new_cloudpath_from_parts</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">parts</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Create a new cloud path from parsed parts without re-parsing a URI string."""</span>
+        <span class="n">obj</span><span class="p">:</span> <span class="n">CloudPath</span>
+        <span class="k">if</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
+            <span class="n">obj</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">with_segments</span><span class="p">(</span><span class="o">*</span><span class="n">parts</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
+            <span class="n">obj</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_from_parsed_parts</span><span class="p">(</span>  <span class="c1"># type: ignore[attr-defined]</span>
+                <span class="s2">""</span><span class="p">,</span> <span class="s2">""</span><span class="p">,</span> <span class="nb">list</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span>
+            <span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">_async_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async_client</span>
+        <span class="k">return</span> <span class="n">obj</span>
+
     <span class="nd">@property</span><span id="panpath.cloud.CloudPath.parent"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.parent" href="../../panpath.cloud/#panpath.cloud.CloudPath.parent">DOCS</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">parent</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Return parent directory as same path type."""</span>
-        <span class="n">parent_path</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="n">parent</span><span class="o">.</span><span class="n">fget</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>  <span class="c1"># type: ignore</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">parent_path</span><span class="p">))</span>
+<span class="w">        </span><span class="sd">"""Return parent directory as same path type, stopping at bucket root."""</span>
+        <span class="n">parts</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">parts</span>
+        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="mi">2</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath_from_parts</span><span class="p">(</span><span class="n">parts</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span>
+
+    <span class="nd">@property</span><span id="panpath.cloud.CloudPath.parents"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.parents" href="../../panpath.cloud/#panpath.cloud.CloudPath.parents">DOCS</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">parents</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="s2">"CloudPath"</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return logical ancestors as same path type, stopping at bucket root."""</span>
+        <span class="n">parts</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">parts</span>
+        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="mi">2</span><span class="p">:</span>
+            <span class="k">return</span> <span class="p">()</span>
+        <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath_from_parts</span><span class="p">(</span><span class="n">parts</span><span class="p">[:</span><span class="n">i</span><span class="p">])</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__truediv__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.__truediv__"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.__truediv__" href="../../panpath.cloud/#panpath.cloud.CloudPath.__truediv__">DOCS</a>
 <span class="w">        </span><span class="sd">"""Join paths while preserving type and client."""</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="fm">__truediv__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">result</span><span class="p">))</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">other_parts</span> <span class="o">=</span> <span class="n">_split_join_parts</span><span class="p">(</span><span class="n">other</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">TypeError</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">NotImplemented</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath_from_parts</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">parts</span> <span class="o">+</span> <span class="n">other_parts</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__rtruediv__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.__rtruediv__"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.__rtruediv__" href="../../panpath.cloud/#panpath.cloud.CloudPath.__rtruediv__">DOCS</a>
 <span class="w">        </span><span class="sd">"""Right join paths while preserving type and client."""</span>
@@ -2172,8 +2209,31 @@
 
     <span class="k">def</span><span class="w"> </span><span class="nf">joinpath</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.joinpath"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.joinpath" href="../../panpath.cloud/#panpath.cloud.CloudPath.joinpath">DOCS</a>
 <span class="w">        </span><span class="sd">"""Join paths while preserving type and client."""</span>
-        <span class="n">result</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="n">joinpath</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">result</span><span class="p">))</span>
+        <span class="n">parts</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">parts</span>
+        <span class="k">for</span> <span class="n">arg</span> <span class="ow">in</span> <span class="n">args</span><span class="p">:</span>
+            <span class="n">parts</span> <span class="o">=</span> <span class="n">parts</span> <span class="o">+</span> <span class="n">_split_join_parts</span><span class="p">(</span><span class="n">arg</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_cloudpath_from_parts</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">with_name</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.with_name"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.with_name" href="../../panpath.cloud/#panpath.cloud.CloudPath.with_name">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return a new path with the filename changed, preserving clients."""</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_async_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async_client</span>
+        <span class="k">return</span> <span class="n">result</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">with_suffix</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">suffix</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.with_suffix"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.with_suffix" href="../../panpath.cloud/#panpath.cloud.CloudPath.with_suffix">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return a new path with the file suffix changed, preserving clients."""</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="n">with_suffix</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">suffix</span><span class="p">)</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_async_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async_client</span>
+        <span class="k">return</span> <span class="n">result</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">with_stem</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">stem</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span><span id="panpath.cloud.CloudPath.with_stem"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.with_stem" href="../../panpath.cloud/#panpath.cloud.CloudPath.with_stem">DOCS</a>
+<span class="w">        </span><span class="sd">"""Return a new path with the stem changed, preserving clients."""</span>
+        <span class="n">result</span> <span class="o">=</span> <span class="n">PurePosixPath</span><span class="o">.</span><span class="n">with_stem</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">stem</span><span class="p">)</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span>
+        <span class="n">result</span><span class="o">.</span><span class="n">_async_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_async_client</span>
+        <span class="k">return</span> <span class="n">result</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__str__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span><span id="panpath.cloud.CloudPath.__str__"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.__str__" href="../../panpath.cloud/#panpath.cloud.CloudPath.__str__">DOCS</a>
 <span class="w">        </span><span class="sd">"""Return properly formatted cloud URI with double slash."""</span>
@@ -2514,19 +2574,18 @@
 <span class="sd">            other: Path to which this path should be relative</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            Relative path as LocalPath</span>
+<span class="sd">            Relative path as Path</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">other</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Cannot compute relative path to </span><span class="si">{</span><span class="n">other</span><span class="si">}</span><span class="s2"> of different type"</span><span class="p">)</span>
 
-        <span class="n">self_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">:])</span>
-        <span class="n">other_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="o">*</span><span class="n">other</span><span class="o">.</span><span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">:])</span>
-        <span class="k">try</span><span class="p">:</span>
-            <span class="n">rel_path</span> <span class="o">=</span> <span class="n">self_path</span><span class="o">.</span><span class="n">relative_to</span><span class="p">(</span><span class="n">other_path</span><span class="p">)</span>
-        <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="si">}</span><span class="s2"> is not relative to </span><span class="si">{</span><span class="n">other</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+        <span class="n">self_parts</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+        <span class="n">other_parts</span> <span class="o">=</span> <span class="n">other</span><span class="o">.</span><span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">other_parts</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">self_parts</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">n</span> <span class="ow">or</span> <span class="n">self_parts</span><span class="p">[:</span><span class="n">n</span><span class="p">]</span> <span class="o">!=</span> <span class="n">other_parts</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="si">}</span><span class="s2"> is not relative to </span><span class="si">{</span><span class="n">other</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="n">rel_path</span>
+        <span class="k">return</span> <span class="n">Path</span><span class="p">(</span><span class="o">*</span><span class="n">self_parts</span><span class="p">[</span><span class="n">n</span><span class="p">:])</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">rmtree</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">ignore_errors</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span> <span class="n">onerror</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.cloud.CloudPath.rmtree"></span><a class="mkapi-docs-link" title="panpath.cloud.CloudPath.rmtree" href="../../panpath.cloud/#panpath.cloud.CloudPath.rmtree">DOCS</a>
 <span class="w">        </span><span class="sd">"""Remove directory and all its contents recursively.</span>
@@ -2590,8 +2649,12 @@
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_is_cross_storage_op</span><span class="p">(</span><span class="n">src</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">dst</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Check if operation crosses storage boundaries."""</span>
-        <span class="n">src_scheme</span> <span class="o">=</span> <span class="n">src</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"://"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="s2">"://"</span> <span class="ow">in</span> <span class="n">src</span> <span class="k">else</span> <span class="s2">"file"</span>
-        <span class="n">dst_scheme</span> <span class="o">=</span> <span class="n">dst</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"://"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="s2">"://"</span> <span class="ow">in</span> <span class="n">dst</span> <span class="k">else</span> <span class="s2">"file"</span>
+        <span class="n">src_scheme</span> <span class="o">=</span> <span class="n">src</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"://"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">if</span> <span class="s2">"://"</span> <span class="ow">in</span> <span class="n">src</span> <span class="k">else</span> <span class="s2">"file"</span>
+        <span class="n">dst_scheme</span> <span class="o">=</span> <span class="n">dst</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"://"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="k">if</span> <span class="s2">"://"</span> <span class="ow">in</span> <span class="n">dst</span> <span class="k">else</span> <span class="s2">"file"</span>
+        <span class="k">if</span> <span class="n">src_scheme</span> <span class="o">==</span> <span class="s2">"az"</span><span class="p">:</span>
+            <span class="n">src_scheme</span> <span class="o">=</span> <span class="s2">"azure"</span>
+        <span class="k">if</span> <span class="n">dst_scheme</span> <span class="o">==</span> <span class="s2">"az"</span><span class="p">:</span>
+            <span class="n">dst_scheme</span> <span class="o">=</span> <span class="s2">"azure"</span>
         <span class="k">return</span> <span class="n">src_scheme</span> <span class="o">!=</span> <span class="n">dst_scheme</span>
 
     <span class="nd">@staticmethod</span>

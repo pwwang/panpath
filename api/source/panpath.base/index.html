@@ -2088,7 +2088,12 @@
         <span class="n">scheme</span> <span class="o">=</span> <span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
         <span class="c1"># Special handling for file:// URLs - strip to local path</span>
         <span class="k">if</span> <span class="n">scheme</span> <span class="o">==</span> <span class="s2">"file"</span><span class="p">:</span>
-            <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="n">path</span><span class="p">[</span><span class="mi">7</span><span class="p">:]</span>  <span class="c1"># Keeps path from file://path</span>
+            <span class="n">local_path</span> <span class="o">=</span> <span class="n">path</span><span class="p">[</span><span class="mi">7</span><span class="p">:]</span>  <span class="c1"># Keeps path from file://path</span>
+            <span class="k">if</span> <span class="n">local_path</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"localhost/"</span><span class="p">):</span>
+                <span class="n">local_path</span> <span class="o">=</span> <span class="n">local_path</span><span class="p">[</span><span class="mi">9</span><span class="p">:]</span>
+            <span class="k">elif</span> <span class="n">local_path</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="o">==</span> <span class="s2">"localhost"</span><span class="p">:</span>
+                <span class="n">local_path</span> <span class="o">=</span> <span class="s2">"/"</span>
+            <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="n">local_path</span>
         <span class="k">return</span> <span class="n">scheme</span><span class="p">,</span> <span class="n">path</span>
     <span class="k">return</span> <span class="kc">None</span><span class="p">,</span> <span class="n">path</span>
 
@@ -2149,8 +2154,10 @@
 
         <span class="n">path</span> <span class="o">=</span> <span class="n">args</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">PanPath</span><span class="p">):</span>
-            <span class="c1"># If already a PanPath instance, return as is</span>
-            <span class="k">return</span> <span class="n">path</span>
+            <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">args</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="c1"># If already a PanPath instance, return as is</span>
+                <span class="k">return</span> <span class="n">path</span>
+            <span class="k">return</span> <span class="n">path</span><span class="o">.</span><span class="n">joinpath</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">[</span><span class="mi">1</span><span class="p">:])</span>
 
         <span class="n">path_str</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
 
@@ -2177,7 +2184,8 @@
         <span class="c1"># Cloud path - look up in registry and instantiate</span>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">path_class</span> <span class="o">=</span> <span class="n">get_path_class</span><span class="p">(</span><span class="n">scheme</span><span class="p">)</span>
-            <span class="k">return</span> <span class="n">path_class</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>  <span class="c1"># type: ignore[no-any-return]</span>
+            <span class="n">normalized_first</span> <span class="o">=</span> <span class="n">scheme</span> <span class="o">+</span> <span class="n">path_str</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">scheme</span><span class="p">)</span> <span class="p">:]</span>
+            <span class="k">return</span> <span class="n">path_class</span><span class="p">(</span><span class="n">normalized_first</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">[</span><span class="mi">1</span><span class="p">:],</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>  <span class="c1"># type: ignore[no-any-return]</span>
         <span class="k">except</span> <span class="ne">KeyError</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unsupported URI scheme: </span><span class="si">{</span><span class="n">scheme</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
 
@@ -2252,6 +2260,7 @@
 <span class="sd">        Args:</span>
 <span class="sd">            missing_ok: If True, does not raise an error if the file does not exist.</span>
 <span class="sd">        """</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_iterdir</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AsyncGenerator</span><span class="p">[</span><span class="s2">"PanPath"</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span><span id="panpath.base.PanPath.a_iterdir"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_iterdir" href="../../panpath.base/#panpath.base.PanPath.a_iterdir">DOCS</a>
 <span class="w">        </span><span class="sd">"""Asynchronously iterate over directory contents.</span>
@@ -2317,6 +2326,7 @@
 <span class="sd">            parents: If True, create parent directories as needed.</span>
 <span class="sd">            exist_ok: If True, does not raise an error if the directory already exists.</span>
 <span class="sd">        """</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_glob</span><span class="p">(</span><span id="panpath.base.PanPath.a_glob"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_glob" href="../../panpath.base/#panpath.base.PanPath.a_glob">DOCS</a>
         <span class="bp">self</span><span class="p">,</span>
@@ -2367,6 +2377,7 @@
 <span class="sd">            mode: File mode (permissions) to set if creating the file.</span>
 <span class="sd">            exist_ok: If False, raises an error if the file already exists.</span>
 <span class="sd">        """</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_rename</span><span class="p">(</span><span id="panpath.base.PanPath.a_rename"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_rename" href="../../panpath.base/#panpath.base.PanPath.a_rename">DOCS</a>
         <span class="bp">self</span><span class="p">,</span>
@@ -2398,6 +2409,7 @@
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_rmdir</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.base.PanPath.a_rmdir"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_rmdir" href="../../panpath.base/#panpath.base.PanPath.a_rmdir">DOCS</a>
 <span class="w">        </span><span class="sd">"""Asynchronously remove the directory and its contents recursively."""</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_is_symlink</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span><span id="panpath.base.PanPath.a_is_symlink"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_is_symlink" href="../../panpath.base/#panpath.base.PanPath.a_is_symlink">DOCS</a>
 <span class="w">        </span><span class="sd">"""Asynchronously check if the path is a symbolic link.</span>
@@ -2437,6 +2449,7 @@
 <span class="sd">            target: The target PanPath the symlink points to.</span>
 <span class="sd">            target_is_directory: Whether the target is a directory (ignored for cloud paths).</span>
 <span class="sd">        """</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_rmtree</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">ignore_errors</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span> <span class="n">onerror</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span><span id="panpath.base.PanPath.a_rmtree"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_rmtree" href="../../panpath.base/#panpath.base.PanPath.a_rmtree">DOCS</a>
 <span class="w">        </span><span class="sd">"""Asynchronously remove the directory and all its contents recursively.</span>
@@ -2445,6 +2458,7 @@
 <span class="sd">            ignore_errors: If True, ignores errors during removal.</span>
 <span class="sd">            onerror: Optional async function to call on errors.</span>
 <span class="sd">        """</span>
+        <span class="k">raise</span> <span class="ne">NotImplementedError</span>
 
     <span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">a_copy</span><span class="p">(</span><span id="panpath.base.PanPath.a_copy"></span><a class="mkapi-docs-link" title="panpath.base.PanPath.a_copy" href="../../panpath.base/#panpath.base.PanPath.a_copy">DOCS</a>
         <span class="bp">self</span><span class="p">,</span>
