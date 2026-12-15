@@ -22,6 +22,8 @@ import re
 import warnings
 import weakref
 
+_SLASH_RUN = re.compile(r"/+")
+
 # Per-event-loop registry of AsyncClient instances with open SDK clients.
 # Values are strong so loop shutdown can still close them; clients therefore
 # must not hold their loop strongly or the weak key would never die.
@@ -104,11 +106,12 @@ class Client(ABC):
             Tuple of (bucket/container, blob/object key)
         """
         for prefix in cls.prefix:
-            if path.startswith(f"{prefix}://"):
-                path = path[len(f"{prefix}://") :]
+            n = len(prefix) + 3
+            if path[:n].lower() == f"{prefix.lower()}://":
+                path = path[n:]
                 break
 
-        path = re.sub(r"/+", "/", path)  # Normalize slashes
+        path = _SLASH_RUN.sub("/", path)  # Normalize slashes
         parts = path.split("/", 1)
         bucket = parts[0].lstrip("/")
         blob = parts[1] if len(parts) > 1 else ""

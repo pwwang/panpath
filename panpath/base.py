@@ -30,7 +30,12 @@ def _parse_uri(path: str) -> tuple[Union[str, None], str]:
         scheme = match.group(1).lower()
         # Special handling for file:// URLs - strip to local path
         if scheme == "file":
-            return None, path[7:]  # Keeps path from file://path
+            local_path = path[7:]  # Keeps path from file://path
+            if local_path.lower().startswith("localhost/"):
+                local_path = local_path[9:]
+            elif local_path.lower() == "localhost":
+                local_path = "/"
+            return None, local_path
         return scheme, path
     return None, path
 
@@ -91,8 +96,10 @@ class PanPath(PathlibPath):
 
         path = args[0]
         if isinstance(path, PanPath):
-            # If already a PanPath instance, return as is
-            return path
+            if len(args) == 1:
+                # If already a PanPath instance, return as is
+                return path
+            return path.joinpath(*args[1:])
 
         path_str = str(path)
 
@@ -119,7 +126,8 @@ class PanPath(PathlibPath):
         # Cloud path - look up in registry and instantiate
         try:
             path_class = get_path_class(scheme)
-            return path_class(*args, **kwargs)  # type: ignore[no-any-return]
+            normalized_first = scheme + path_str[len(scheme) :]
+            return path_class(normalized_first, *args[1:], **kwargs)  # type: ignore[no-any-return]
         except KeyError:
             raise ValueError(f"Unsupported URI scheme: {scheme!r}")
 
@@ -194,6 +202,7 @@ class PanPath(PathlibPath):
         Args:
             missing_ok: If True, does not raise an error if the file does not exist.
         """
+        raise NotImplementedError
 
     async def a_iterdir(self) -> AsyncGenerator["PanPath", None]:
         """Asynchronously iterate over directory contents.
@@ -259,6 +268,7 @@ class PanPath(PathlibPath):
             parents: If True, create parent directories as needed.
             exist_ok: If True, does not raise an error if the directory already exists.
         """
+        raise NotImplementedError
 
     async def a_glob(
         self,
@@ -309,6 +319,7 @@ class PanPath(PathlibPath):
             mode: File mode (permissions) to set if creating the file.
             exist_ok: If False, raises an error if the file already exists.
         """
+        raise NotImplementedError
 
     async def a_rename(
         self,
@@ -340,6 +351,7 @@ class PanPath(PathlibPath):
 
     async def a_rmdir(self) -> None:
         """Asynchronously remove the directory and its contents recursively."""
+        raise NotImplementedError
 
     async def a_is_symlink(self) -> bool:
         """Asynchronously check if the path is a symbolic link.
@@ -379,6 +391,7 @@ class PanPath(PathlibPath):
             target: The target PanPath the symlink points to.
             target_is_directory: Whether the target is a directory (ignored for cloud paths).
         """
+        raise NotImplementedError
 
     async def a_rmtree(self, ignore_errors: bool = False, onerror: Any = None) -> None:
         """Asynchronously remove the directory and all its contents recursively.
@@ -387,6 +400,7 @@ class PanPath(PathlibPath):
             ignore_errors: If True, ignores errors during removal.
             onerror: Optional async function to call on errors.
         """
+        raise NotImplementedError
 
     async def a_copy(
         self,

@@ -1,6 +1,7 @@
 """Base classes for cloud path implementations."""
 from __future__ import annotations
 
+import os
 import sys
 
 from abc import ABC, abstractmethod
@@ -24,6 +25,19 @@ if TYPE_CHECKING:
     from panpath.clients import AsyncClient, AsyncFileHandle, SyncClient
 
 
+def _split_join_parts(arg: Any) -> Tuple[str, ...]:
+    """Convert a join operand (str or PathLike) into normalized relative parts."""
+    raw = os.fspath(arg)
+    if not isinstance(raw, str):
+        raise TypeError(
+            "argument should be a str or an os.PathLike object where "
+            f"__fspath__ returns a str, not {type(raw).__name__!r}"
+        )
+    if "/" not in raw:
+        return () if raw in ("", ".") else (raw,)
+    return PurePosixPath(raw.lstrip("/")).parts
+
+
 class CloudPath(PanPath, PurePosixPath, ABC):
     """Base class for cloud path implementations.
 
@@ -45,20 +59,14 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         obj = PurePosixPath.__new__(cls, *args)
         obj._client = client
         obj._async_client = async_client
+        if sys.version_info >= (3, 12):
+            # Python 3.12+ builds _raw_paths in __init__; do it here so the
+            # re-entrant __init__ call from the PanPath factory is a no-op.
+            PurePosixPath.__init__(obj, *args)  # type: ignore
         return obj
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Initialize cloud path (clients already handled in __new__())."""
-        # Remove client from kwargs if present (already handled in __new__())
-        kwargs.pop("client", None)
-        kwargs.pop("async_client", None)
-        # Python version compatibility for PurePosixPath.__init__():
-        # - Python 3.9-3.11: Fully initialized in __new__()
-        # - Python 3.12+: Needs __init__(*args) to set _raw_paths
-        if sys.version_info >= (3, 12):
-            # Python 3.12+ requires calling __init__ with args to set internal properties
-            PurePosixPath.__init__(self, *args)  # type: ignore
-        # Python 3.9-3.11: already initialized in __new__(), nothing to do
+        """Initialize cloud path (already done in __new__())."""
 
     @property
     def client(self) -> "SyncClient":
@@ -91,21 +99,50 @@ class CloudPath(PanPath, PurePosixPath, ABC):
     def _new_cloudpath(self, path: str) -> "CloudPath":
         """Create a new cloud path preserving client and type.
 
-        This is called by parent, joinpath, etc. to maintain the path type
+        This is called by iterdir, glob, walk, etc. to maintain the path type
         and associated client.
         """
         return self.__class__(path, client=self._client, async_client=self._async_client)
 
+    def _new_cloudpath_from_parts(self, parts: Tuple[str, ...]) -> "CloudPath":
+        """Create a new cloud path from parsed parts without re-parsing a URI string."""
+        obj: CloudPath
+        if sys.version_info >= (3, 12):
+            obj = self.with_segments(*parts)
+        elif sys.version_info < (3, 12):
+            obj = self.__class__._from_parsed_parts(  # type: ignore[attr-defined]
+                "", "", list(parts)
+            )
+        obj._client = self._client
+        obj._async_client = self._async_client
+        return obj
+
     @property
     def parent(self) -> "CloudPath":
-        """Return parent directory as same path type."""
-        parent_path = PurePosixPath.parent.fget(self)  # type: ignore
-        return self._new_cloudpath(str(parent_path))
+        """Return parent directory as same path type, stopping at bucket root."""
+        parts = self.parts
+        if len(parts) <= 2:
+            return self
+        return self._new_cloudpath_from_parts(parts[:-1])
+
+    @property
+    def parents(self) -> Tuple["CloudPath", ...]:
+        """Return logical ancestors as same path type, stopping at bucket root."""
+        parts = self.parts
+        if len(parts) <= 2:
+            return ()
+        return tuple(
+            self._new_cloudpath_from_parts(parts[:i])
+            for i in range(len(parts) - 1, 1, -1)
+        )
 
     def __truediv__(self, other: Any) -> "CloudPath":
         """Join paths while preserving type and client."""
-        result = PurePosixPath.__truediv__(self, other)
-        return self._new_cloudpath(str(result))
+        try:
+            other_parts = _split_join_parts(other)
+        except TypeError:
+            return NotImplemented
+        return self._new_cloudpath_from_parts(self.parts + other_parts)
 
     def __rtruediv__(self, other: Any) -> "CloudPath":
         """Right join paths while preserving type and client."""
@@ -114,8 +151,31 @@ class CloudPath(PanPath, PurePosixPath, ABC):
 
     def joinpath(self, *args: Any) -> "CloudPath":
         """Join paths while preserving type and client."""
-        result = PurePosixPath.joinpath(self, *args)
-        return self._new_cloudpath(str(result))
+        parts = self.parts
+        for arg in args:
+            parts = parts + _split_join_parts(arg)
+        return self._new_cloudpath_from_parts(parts)
+
+    def with_name(self, name: str) -> "CloudPath":
+        """Return a new path with the filename changed, preserving clients."""
+        result = PurePosixPath.with_name(self, name)
+        result._client = self._client
+        result._async_client = self._async_client
+        return result
+
+    def with_suffix(self, suffix: str) -> "CloudPath":
+        """Return a new path with the file suffix changed, preserving clients."""
+        result = PurePosixPath.with_suffix(self, suffix)
+        result._client = self._client
+        result._async_client = self._async_client
+        return result
+
+    def with_stem(self, stem: str) -> "CloudPath":
+        """Return a new path with the stem changed, preserving clients."""
+        result = PurePosixPath.with_stem(self, stem)
+        result._client = self._client
+        result._async_client = self._async_client
+        return result
 
     def __str__(self) -> str:
         """Return properly formatted cloud URI with double slash."""
@@ -456,19 +516,18 @@ class CloudPath(PanPath, PurePosixPath, ABC):
             other: Path to which this path should be relative
 
         Returns:
-            Relative path as LocalPath
+            Relative path as Path
         """
         if not isinstance(other, self.__class__):
             raise TypeError(f"Cannot compute relative path to {other} of different type")
 
-        self_path = Path(*self.parts[1:])
-        other_path = Path(*other.parts[1:])
-        try:
-            rel_path = self_path.relative_to(other_path)
-        except ValueError:
-            raise ValueError(f"{self} is not relative to {other}") from None
+        self_parts = self.parts[1:]
+        other_parts = other.parts[1:]
+        n = len(other_parts)
+        if len(self_parts) < n or self_parts[:n] != other_parts:
+            raise ValueError(f"{self} is not relative to {other}")
 
-        return rel_path
+        return Path(*self_parts[n:])
 
     def rmtree(self, ignore_errors: bool = False, onerror: Optional[Any] = None) -> None:
         """Remove directory and all its contents recursively.
@@ -532,8 +591,12 @@ class CloudPath(PanPath, PurePosixPath, ABC):
     @staticmethod
     def _is_cross_storage_op(src: str, dst: str) -> bool:
         """Check if operation crosses storage boundaries."""
-        src_scheme = src.split("://")[0] if "://" in src else "file"
-        dst_scheme = dst.split("://")[0] if "://" in dst else "file"
+        src_scheme = src.split("://", 1)[0].lower() if "://" in src else "file"
+        dst_scheme = dst.split("://", 1)[0].lower() if "://" in dst else "file"
+        if src_scheme == "az":
+            src_scheme = "azure"
+        if dst_scheme == "az":
+            dst_scheme = "azure"
         return src_scheme != dst_scheme
 
     @staticmethod
