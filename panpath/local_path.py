@@ -51,7 +51,7 @@ def _match_everything(name: str) -> bool:
     return True
 
 
-def _compile_segment(segment: str) -> Callable[[str], Any]:
+def _compile_segment(segment: str, case_sensitive: bool = True) -> Callable[[str], Any]:
     """Compile one path component to a full-match matcher.
 
     ``fnmatch.translate`` is what pathlib itself compiles, and a directory
@@ -60,7 +60,8 @@ def _compile_segment(segment: str) -> Callable[[str], Any]:
     """
     if segment == "*":
         return _match_everything
-    return re.compile(fnmatch.translate(segment)).match
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return re.compile(fnmatch.translate(segment), flags).match
 
 
 def _subdirs(directory: Path) -> List[Path]:
@@ -125,7 +126,13 @@ def _iter_entries_recursive(directory: Path) -> Iterator[Path]:
         yield from _iter_entries_recursive(child)
 
 
-def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> Iterator["Path"]:
+def _select(
+    directory: Path,
+    parts: List[str],
+    index: int,
+    trailing: bool,
+    case_sensitive: bool = True,
+) -> Iterator["Path"]:
     """Yield paths under ``directory`` matching ``parts[index:]``."""
     part = parts[index]
     last = index == len(parts) - 1
@@ -137,7 +144,7 @@ def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> It
             # inside 'sub/'. (Adjacent '**' parts were collapsed beforehand,
             # as pathlib does.)
             for start in _iter_real_dirs(directory):
-                yield from _select(start, parts, index + 1, trailing)
+                yield from _select(start, parts, index + 1, trailing, case_sensitive)
         elif _STARSTAR_MATCHES_FILES:
             if trailing:
                 # 3.13+ still honours a trailing slash: directories only.
@@ -150,8 +157,8 @@ def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> It
                 yield start
         return
 
-    if _has_magic(part):
-        match = _compile_segment(part)
+    if _has_magic(part) or not case_sensitive:
+        match = _compile_segment(part, case_sensitive)
         # A wildcard in a non-terminal position only descends into
         # directories; note is_dir() follows symlinks, so '*/*.txt' does look
         # inside a symlinked directory, exactly as pathlib's selectors do.
@@ -182,7 +189,7 @@ def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> It
                 except OSError:
                     continue
         for child in children:
-            yield from _select(child, parts, index + 1, trailing)
+            yield from _select(child, parts, index + 1, trailing, case_sensitive)
         return
 
     # Literal name: one stat instead of listing the directory.
@@ -203,10 +210,15 @@ def _select(directory: Path, parts: List[str], index: int, trailing: bool) -> It
     if last:
         yield child
     else:
-        yield from _select(child, parts, index + 1, trailing)
+        yield from _select(child, parts, index + 1, trailing, case_sensitive)
 
 
-def _scandir_glob(base: Path, pattern: str) -> Iterator[Path]:
+def _scandir_glob(
+    base: Path,
+    pattern: str,
+    *,
+    case_sensitive: Optional[bool] = None,
+) -> Iterator[Path]:
     """Yield ``base``-relative ``pattern`` matches, streaming from ``scandir``.
 
     Match set and errors are those of ``base.glob(pattern)``; only the order
@@ -215,6 +227,8 @@ def _scandir_glob(base: Path, pattern: str) -> Iterator[Path]:
     resolved by one ``os.scandir`` pass over one directory, and only the
     directories on the current path are held open.
     """
+    if case_sensitive is None:
+        case_sensitive = os.name != "nt"
     path = Path(pattern)
     if path.anchor:
         raise NotImplementedError("Non-relative patterns are unsupported")
@@ -245,7 +259,7 @@ def _scandir_glob(base: Path, pattern: str) -> Iterator[Path]:
             return
     except OSError:
         return
-    yield from _select(base, parts, 0, trailing)
+    yield from _select(base, parts, 0, trailing, case_sensitive)
 
 
 try:
@@ -377,10 +391,10 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         """
         return await self.a_rename(target)
 
-    async def a_resolve(self) -> "PanPath":
+    async def a_resolve(self, strict: bool = False) -> "PanPath":
         """Resolve to an absolute path, following symlinks (async)."""
         # Pure path arithmetic plus at most one readlink; no thread hop needed.
-        return self.resolve()
+        return self.resolve(strict=strict)
 
     async def a_copy(self, target: Union[str, "Path"], follow_symlinks: bool = True) -> "PanPath":
         """Copy file to target.
@@ -447,11 +461,19 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
     async def a_walk(  # type: ignore[override]
         self,
+        top_down: bool = True,
+        on_error: Optional[Callable[[OSError], object]] = None,
+        follow_symlinks: bool = False,
     ) -> AsyncGenerator[Tuple["LocalPath", List[str], List[str]], None]:
         """Asynchronously walk the directory tree.
 
-        Returns:
-            A list of tuples (dirpath, dirnames, filenames)
+        Args:
+            top_down: If True, yield directories before their subdirectories.
+            on_error: Optional callback invoked with an OSError if scanning fails.
+            follow_symlinks: If True, traverse symbolic links to directories.
+
+        Yields:
+            Tuples of (dirpath, dirnames, filenames)
         """
         if not HAS_AIOFILES:
             raise MissingDependencyError(
@@ -459,18 +481,35 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 package="aiofiles",
                 extra="all-async",
             )
+        try:
+            entries = await aiofiles.os.listdir(str(self))
+        except OSError as error:
+            if on_error is not None:
+                on_error(error)
+            return
         dirnames = []
         filenames = []
-        for entry in await aiofiles.os.listdir(str(self)):
+        for entry in entries:
             path = self / entry
-            if not await path.a_is_symlink() and await path.a_is_dir():
+            if follow_symlinks:
+                is_dir = await path.a_is_dir()
+            else:
+                is_dir = not await path.a_is_symlink() and await path.a_is_dir()
+            if is_dir:
                 dirnames.append(entry)
             else:
                 filenames.append(entry)
-        yield (self, dirnames, filenames)
+        if top_down:
+            yield (self, dirnames, filenames)
         for dirname in dirnames:
-            async for sub in (self / dirname).a_walk():
+            async for sub in (self / dirname).a_walk(
+                top_down=top_down,
+                on_error=on_error,
+                follow_symlinks=follow_symlinks,
+            ):
                 yield sub
+        if not top_down:
+            yield (self, dirnames, filenames)
 
     async def a_readlink(self) -> "LocalPath":
         """Asynchronously read the target of a symbolic link.
@@ -510,6 +549,8 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
     async def a_glob(  # type: ignore[override]
         self,
         pattern: str,
+        *,
+        case_sensitive: Optional[bool] = None,
     ) -> AsyncGenerator["LocalPath", None]:
         """Asynchronously yield paths matching the glob pattern.
 
@@ -535,7 +576,11 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         def _produce() -> None:
             try:
-                matches = _scandir_glob(self, pattern)
+                matches = (
+                    _scandir_glob(self, pattern)
+                    if case_sensitive is None
+                    else _scandir_glob(self, pattern, case_sensitive=case_sensitive)
+                )
                 try:
                     for match in matches:
                         if stop.is_set():
@@ -581,6 +626,8 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
     async def a_rglob(  # type: ignore[override]
         self,
         pattern: str,
+        *,
+        case_sensitive: Optional[bool] = None,
     ) -> AsyncGenerator["LocalPath", None]:
         """Recursively yield all existing files matching the given pattern.
 
@@ -596,7 +643,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
 
         # use a_glob to implement rglob; closing the inner generator on early
         # exit stops its worker thread instead of leaving it walking.
-        paths = self.a_glob(f"**/{pattern}")
+        paths = self.a_glob(f"**/{pattern}", case_sensitive=case_sensitive)
         try:
             async for path in paths:
                 yield path
@@ -604,7 +651,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
             await paths.aclose()
 
     # Async I/O operations (prefixed with a_)
-    async def a_exists(self) -> bool:
+    async def a_exists(self, *, follow_symlinks: bool = True) -> bool:
         """Check if path exists (async)."""
         if not HAS_AIOFILES:
             raise MissingDependencyError(
@@ -612,6 +659,8 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 package="aiofiles",
                 extra="all-async",
             )
+        if not follow_symlinks:
+            return await asyncio.to_thread(os.path.lexists, str(self))
         return await aiofiles.os.path.exists(str(self))  # type: ignore[no-any-return]
 
     async def a_is_file(self) -> bool:
@@ -662,7 +711,11 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         async with aiofiles.open(str(self), mode="rb") as f:
             return await f.read()  # type: ignore[no-any-return]
 
-    async def a_read_text(self, encoding: str = "utf-8") -> str:
+    async def a_read_text(
+        self,
+        encoding: Optional[str] = None,
+        errors: Optional[str] = None,
+    ) -> str:
         """Read file as text (async)."""
         if not HAS_AIOFILES:
             raise MissingDependencyError(
@@ -671,7 +724,9 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 extra="all-async",
             )
 
-        async with aiofiles.open(str(self), mode="r", encoding=encoding) as f:
+        async with aiofiles.open(
+            str(self), mode="r", encoding=encoding, errors=errors
+        ) as f:
             return await f.read()  # type: ignore[no-any-return]
 
     async def a_write_bytes(self, data: bytes) -> int:
@@ -686,7 +741,13 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         async with aiofiles.open(str(self), mode="wb") as f:
             return await f.write(data)  # type: ignore[no-any-return]
 
-    async def a_write_text(self, data: str, encoding: str = "utf-8") -> int:
+    async def a_write_text(
+        self,
+        data: str,
+        encoding: Optional[str] = None,
+        errors: Optional[str] = None,
+        newline: Optional[str] = None,
+    ) -> int:
         """Write text to file (async)."""
         if not HAS_AIOFILES:
             raise MissingDependencyError(
@@ -695,7 +756,13 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
                 extra="all-async",
             )
 
-        async with aiofiles.open(str(self), mode="w", encoding=encoding) as f:
+        async with aiofiles.open(
+            str(self),
+            mode="w",
+            encoding=encoding,
+            errors=errors,
+            newline=newline,
+        ) as f:
             return await f.write(data)  # type: ignore[no-any-return]
 
     async def a_is_symlink(self) -> bool:
@@ -786,7 +853,7 @@ class LocalPath(_ConcretePath, PanPath):  # type: ignore[valid-type, misc]
         for item in await aiofiles.os.listdir(str(self)):
             yield self / item
 
-    async def a_stat(self, follow_symlinks: bool = True) -> os.stat_result:
+    async def a_stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
         """Get file stats (async)."""
         if not HAS_AIOFILES:
             raise MissingDependencyError(

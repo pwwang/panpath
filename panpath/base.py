@@ -134,16 +134,22 @@ class PanPath(PathlibPath):
     # These methods are used for IDE type hinting and documentation generation.
     # Actual implementations are in LocalPath and CloudPath subclasses and
     # are routed via __new__.
-    async def a_resolve(self) -> "PanPath":
+    async def a_resolve(self, strict: bool = False) -> "PanPath":
         """Resolve to absolute path (no-op for cloud paths).
+
+        Args:
+            strict: If True, raise if the path does not exist.
 
         Returns:
             Self (cloud paths are already absolute)
         """
         raise NotImplementedError
 
-    async def a_exists(self) -> bool:
+    async def a_exists(self, *, follow_symlinks: bool = True) -> bool:
         """Asynchronously check if the path exists.
+
+        Args:
+            follow_symlinks: If False, report existence of the symlink itself.
 
         Returns:
             True if the path exists, False otherwise.
@@ -246,6 +252,7 @@ class PanPath(PathlibPath):
 
     async def a_stat(
         self,
+        *,
         follow_symlinks: bool = True,
     ) -> os.stat_result:
         """Asynchronously get the file or directory's status information.

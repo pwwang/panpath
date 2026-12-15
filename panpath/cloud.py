@@ -374,10 +374,11 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         for d, subdirs, files in self.client.walk(str(self)):
             yield self._new_cloudpath(d), subdirs, files
 
-    def touch(self, exist_ok: bool = True) -> None:  # type: ignore[override]
+    def touch(self, mode: int = 0o666, exist_ok: bool = True) -> None:
         """Create empty file.
 
         Args:
+            mode: Ignored; object stores have no file mode bits.
             exist_ok: If False, raise error if file exists
         """
         self.client.touch(str(self), exist_ok=exist_ok)
@@ -496,11 +497,16 @@ class CloudPath(PanPath, PurePosixPath, ABC):
             async_client=self._async_client,
         )
 
-    def symlink_to(self, target: Union[str, "CloudPath"]) -> None:  # type: ignore[override]
+    def symlink_to(  # type: ignore[override]
+        self,
+        target: Union[str, "CloudPath"],
+        target_is_directory: bool = False,
+    ) -> None:
         """Create symlink pointing to target (via metadata).
 
         Args:
             target: Path this symlink should point to (absolute with scheme or relative)
+            target_is_directory: Ignored (for compatibility with pathlib)
         """
         target_str = str(target)
         # If target doesn't have a scheme prefix, treat as relative path
@@ -675,8 +681,14 @@ class CloudPath(PanPath, PurePosixPath, ABC):
                 )
 
     # Async methods (prefixed with a_)
-    async def a_exists(self) -> bool:
-        """Check if path exists."""
+    async def a_exists(self, *, follow_symlinks: bool = True) -> bool:
+        """Check if path exists.
+
+        Args:
+            follow_symlinks: If False, report existence of the symlink itself.
+        """
+        if not follow_symlinks and await self.a_is_symlink():
+            return True
         return await self.async_client.exists(str(self))
 
     async def a_read_bytes(self) -> bytes:
@@ -725,7 +737,7 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         """Return ``(exists, is_dir)`` for this path."""
         return await self.async_client.path_info(str(self))
 
-    async def a_stat(self, follow_symlinks: bool = True) -> Any:
+    async def a_stat(self, *, follow_symlinks: bool = True) -> Any:
         """Get file stats."""
         if follow_symlinks and await self.a_is_symlink():
             target = await self.a_readlink()
@@ -802,6 +814,7 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         """Create empty file.
 
         Args:
+            mode: Ignored; object stores have no file mode bits.
             exist_ok: If False, raise error if file exists
         """
         await self.async_client.touch(str(self), exist_ok=exist_ok)
@@ -883,8 +896,11 @@ class CloudPath(PanPath, PurePosixPath, ABC):
         # For cloud storage, replace is same as rename (always overwrites)
         return await self.a_rename(target)
 
-    async def a_resolve(self) -> "PanPath":
+    async def a_resolve(self, strict: bool = False) -> "PanPath":
         """Resolve to absolute path (no-op for cloud paths).
+
+        Args:
+            strict: Ignored (cloud paths are always absolute).
 
         Returns:
             Self (cloud paths are already absolute)
