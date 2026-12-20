@@ -106,11 +106,10 @@ class CloudPath(PanPath, PurePosixPath, ABC):
 
     def _new_cloudpath_from_parts(self, parts: Tuple[str, ...]) -> "CloudPath":
         """Create a new cloud path from parsed parts without re-parsing a URI string."""
-        obj: CloudPath
         if sys.version_info >= (3, 12):
             obj = self.with_segments(*parts)
-        elif sys.version_info < (3, 12):
-            obj = self.__class__._from_parsed_parts(  # type: ignore[attr-defined]
+        else:
+            obj: CloudPath = self.__class__._from_parsed_parts(  # type: ignore
                 "", "", list(parts)
             )
         obj._client = self._client

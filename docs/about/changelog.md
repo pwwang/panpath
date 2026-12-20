@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.3]
+
+- perf: fast CloudPath operations and six path invariants (#14)
+- test: property tests for fix families + async signature parity (#15)
+
 ## [0.5.2]
 
 - fix: let large GCS server-side copies outlive the 10s default
