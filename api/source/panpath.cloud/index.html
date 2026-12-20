@@ -1338,14 +1338,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.azure_async_client/" class="md-nav__link">
+      <a href="../../panpath.gs_async_client/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.azure_async_client
+    panpath.gs_async_client
   
 
     
@@ -1366,42 +1366,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.cloud/" class="md-nav__link">
+      <a href="../../panpath.exceptions/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.cloud
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../panpath.local_path/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    panpath.local_path
+    panpath.exceptions
   
 
     
@@ -1450,14 +1422,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.azure_client/" class="md-nav__link">
+      <a href="../../panpath.s3_async_client/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.azure_client
+    panpath.s3_async_client
   
 
     
@@ -1478,42 +1450,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.base/" class="md-nav__link">
+      <a href="../../panpath.clients/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.base
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../panpath.s3_path/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    panpath.s3_path
+    panpath.clients
   
 
     
@@ -1590,14 +1534,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.gs_async_client/" class="md-nav__link">
+      <a href="../../panpath.s3_path/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.gs_async_client
+    panpath.s3_path
   
 
     
@@ -1618,14 +1562,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.exceptions/" class="md-nav__link">
+      <a href="../../panpath.azure_client/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.exceptions
+    panpath.azure_client
   
 
     
@@ -1646,14 +1590,42 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.s3_async_client/" class="md-nav__link">
+      <a href="../../panpath.cloud/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.s3_async_client
+    panpath.cloud
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panpath.azure_async_client/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    panpath.azure_async_client
   
 
     
@@ -1702,14 +1674,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.clients/" class="md-nav__link">
+      <a href="../../panpath.gs_path/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.clients
+    panpath.gs_path
   
 
     
@@ -1730,14 +1702,42 @@
   
   
     <li class="md-nav__item">
-      <a href="../../panpath.gs_path/" class="md-nav__link">
+      <a href="../../panpath.local_path/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    panpath.gs_path
+    panpath.local_path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../panpath.base/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    panpath.base
   
 
     
@@ -2164,11 +2164,10 @@
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_new_cloudpath_from_parts</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">parts</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">"CloudPath"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Create a new cloud path from parsed parts without re-parsing a URI string."""</span>
-        <span class="n">obj</span><span class="p">:</span> <span class="n">CloudPath</span>
         <span class="k">if</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
             <span class="n">obj</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">with_segments</span><span class="p">(</span><span class="o">*</span><span class="n">parts</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">sys</span><span class="o">.</span><span class="n">version_info</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">12</span><span class="p">):</span>
-            <span class="n">obj</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_from_parsed_parts</span><span class="p">(</span>  <span class="c1"># type: ignore[attr-defined]</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">obj</span><span class="p">:</span> <span class="n">CloudPath</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="n">_from_parsed_parts</span><span class="p">(</span>  <span class="c1"># type: ignore</span>
                 <span class="s2">""</span><span class="p">,</span> <span class="s2">""</span><span class="p">,</span> <span class="nb">list</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span>
             <span class="p">)</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">_client</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_client</span>
